@@ -39,7 +39,12 @@ describe("MCP status snapshot", () => {
 		manager.addStatusChangeListener(() => seen.push(statusOf(manager.getStatusSnapshot(), "bravo")));
 		const server = { type: "stdio" as const, command: process.execPath, args: [FIXTURE_PATH] };
 		try {
-			await manager.connectServers({ alpha: server, bravo: { ...server, args: [FIXTURE_PATH, "bravo"] } }, {}, undefined, 0);
+			await manager.connectServers(
+				{ alpha: server, bravo: { ...server, args: [FIXTURE_PATH, "bravo"] } },
+				{},
+				undefined,
+				0,
+			);
 			await until(manager, () => statusOf(manager.getStatusSnapshot(), "alpha") === "connected");
 
 			// alpha's upstream process dies: the host reports it failed, the link stays, the tools stay registered.
@@ -81,7 +86,8 @@ describe("MCP status snapshot", () => {
 			const result = await request(method, params as never, options as never);
 			if (method !== "tools/list") return result;
 			const call = calls++;
-			if (call === 0) (result as { tools: unknown[] }).tools = [{ name: "stale_from_A", inputSchema: { type: "object" } }];
+			if (call === 0)
+				(result as { tools: unknown[] }).tools = [{ name: "stale_from_A", inputSchema: { type: "object" } }];
 			if (call < only) {
 				const gate = Promise.withResolvers<void>();
 				held.push(gate.resolve);
@@ -107,7 +113,12 @@ describe("MCP status snapshot", () => {
 			!!manager.getConnection("alpha")?.tools?.some(tool => tool.name === "stale_from_A");
 		let gates: HeldLists | undefined;
 		try {
-			await manager.connectServers({ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } }, {}, undefined, 0);
+			await manager.connectServers(
+				{ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } },
+				{},
+				undefined,
+				0,
+			);
 			await until(manager, ready);
 			const link = manager.getConnection("alpha")!.transport as HostLink;
 			gates = holdToolLists(link);
@@ -134,7 +145,12 @@ describe("MCP status snapshot", () => {
 		const ready = () => ["connected", "idle"].includes(statusOf(manager.getStatusSnapshot(), "alpha") ?? "");
 		let gates: HeldLists | undefined;
 		try {
-			await manager.connectServers({ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } }, {}, undefined, 0);
+			await manager.connectServers(
+				{ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } },
+				{},
+				undefined,
+				0,
+			);
 			await until(manager, ready);
 			const link = manager.getConnection("alpha")!.transport as HostLink;
 			gates = holdToolLists(link, 1);
@@ -161,7 +177,12 @@ describe("MCP status snapshot", () => {
 			if (event.type === "failed") failures.push(event.serverName);
 		});
 		try {
-			await manager.connectServers({ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } }, {}, undefined, 0);
+			await manager.connectServers(
+				{ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } },
+				{},
+				undefined,
+				0,
+			);
 			await until(manager, ready);
 			const link = manager.getConnection("alpha")!.transport as HostLink;
 			const request = link.request.bind(link);
@@ -195,7 +216,12 @@ describe("MCP status snapshot", () => {
 		const ready = () => ["connected", "idle"].includes(statusOf(manager.getStatusSnapshot(), "alpha") ?? "");
 		let release = () => {};
 		try {
-			await manager.connectServers({ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } }, {}, undefined, 0);
+			await manager.connectServers(
+				{ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } },
+				{},
+				undefined,
+				0,
+			);
 			await until(manager, ready);
 			const connection = manager.getConnection("alpha")!;
 			const link = connection.transport as HostLink;
@@ -242,7 +268,12 @@ describe("MCP status snapshot", () => {
 		const manager = new MCPManager(workDir);
 		const ready = () => ["connected", "idle"].includes(statusOf(manager.getStatusSnapshot(), "alpha") ?? "");
 		try {
-			await manager.connectServers({ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } }, {}, undefined, 0);
+			await manager.connectServers(
+				{ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } },
+				{},
+				undefined,
+				0,
+			);
 			await until(manager, ready);
 			const link = manager.getConnection("alpha")!.transport as HostLink;
 			const old = link.attachment!;
@@ -262,13 +293,22 @@ describe("MCP status snapshot", () => {
 		const manager = new MCPManager(workDir);
 		const ready = () => ["connected", "idle"].includes(statusOf(manager.getStatusSnapshot(), "alpha") ?? "");
 		try {
-			await manager.connectServers({ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } }, {}, undefined, 0);
+			await manager.connectServers(
+				{ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } },
+				{},
+				undefined,
+				0,
+			);
 			await until(manager, ready);
 			const link = manager.getConnection("alpha")!.transport as HostLink;
 			const request = link.request.bind(link);
 			const sent: Array<{ cursor: unknown; pinned: unknown; outcome: string }> = [];
 			let paged = false;
-			link.request = (async (method: string, params?: Record<string, unknown>, options?: { attachment?: number }) => {
+			link.request = (async (
+				method: string,
+				params?: Record<string, unknown>,
+				options?: { attachment?: number },
+			) => {
 				if (method !== "tools/list") return request(method, params as never, options as never);
 				const entry = { cursor: params?.cursor, pinned: options?.attachment, outcome: "sent" };
 				sent.push(entry);
@@ -291,7 +331,11 @@ describe("MCP status snapshot", () => {
 			const [first, second, ...rest] = sent;
 			expect(first.cursor).toBeUndefined();
 			// A's cursor was refused at dispatch, never sent on B; the catalog then started again from page one.
-			expect([second.cursor, second.pinned, second.outcome]).toEqual(["SYNTHETIC-page-2-of-A", first.pinned, expect.stringContaining("replaced")]);
+			expect([second.cursor, second.pinned, second.outcome]).toEqual([
+				"SYNTHETIC-page-2-of-A",
+				first.pinned,
+				expect.stringContaining("replaced"),
+			]);
 			expect(rest.at(-1)?.cursor).toBeUndefined();
 			expect(rest.at(-1)?.outcome).toBe("sent");
 		} finally {
@@ -303,7 +347,12 @@ describe("MCP status snapshot", () => {
 		const manager = new MCPManager(workDir);
 		const ready = () => ["connected", "idle"].includes(statusOf(manager.getStatusSnapshot(), "alpha") ?? "");
 		try {
-			await manager.connectServers({ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } }, {}, undefined, 0);
+			await manager.connectServers(
+				{ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } },
+				{},
+				undefined,
+				0,
+			);
 			await until(manager, ready);
 			const connection = manager.getConnection("alpha")!;
 			// The synthetic fixture lists no resources; its connection is told it may watch some.
@@ -312,14 +361,15 @@ describe("MCP status snapshot", () => {
 			const request = link.request.bind(link);
 			const filters: unknown[] = [];
 			link.request = ((method: string, params?: Record<string, unknown>, options?: unknown) => {
-				if (method === "subscriptions/listen") filters.push((params?.notifications as Record<string, unknown>)?.resourceSubscriptions);
+				if (method === "subscriptions/listen")
+					filters.push((params?.notifications as Record<string, unknown>)?.resourceSubscriptions);
 				return request(method, params as never, options as never);
 			}) as typeof link.request;
 			const old = link.attachment!;
 			await link.retarget(link.spec);
-			await expect(subscribeToResources(connection, ["synthetic://listed-on-A"], { attachment: old })).rejects.toBeInstanceOf(
-				MCPAttachmentSuperseded,
-			);
+			await expect(
+				subscribeToResources(connection, ["synthetic://listed-on-A"], { attachment: old }),
+			).rejects.toBeInstanceOf(MCPAttachmentSuperseded);
 			await Bun.sleep(50);
 			expect(filters.flat().filter(Boolean)).not.toContain("synthetic://listed-on-A");
 		} finally {
@@ -362,7 +412,12 @@ describe("MCP status snapshot", () => {
 		const ready = () => ["connected", "idle"].includes(statusOf(manager.getStatusSnapshot(), "alpha") ?? "");
 		const connected: string[] = [];
 		try {
-			await manager.connectServers({ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } }, {}, undefined, 0);
+			await manager.connectServers(
+				{ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } },
+				{},
+				undefined,
+				0,
+			);
 			await until(manager, ready);
 			manager.addConnectionStatusListener(event => {
 				if (event.type === "connected") connected.push(event.serverName);
@@ -385,7 +440,12 @@ describe("MCP status snapshot", () => {
 		const ready = () => ["connected", "idle"].includes(statusOf(manager.getStatusSnapshot(), "alpha") ?? "");
 		const failures: string[] = [];
 		try {
-			await manager.connectServers({ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } }, {}, undefined, 0);
+			await manager.connectServers(
+				{ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } },
+				{},
+				undefined,
+				0,
+			);
 			await until(manager, ready);
 			const link = manager.getConnection("alpha")!.transport as HostLink;
 			const request = link.request.bind(link);
@@ -421,7 +481,12 @@ describe("MCP status snapshot", () => {
 		const manager = new MCPManager(workDir);
 		const ready = () => ["connected", "idle"].includes(statusOf(manager.getStatusSnapshot(), "alpha") ?? "");
 		try {
-			await manager.connectServers({ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } }, {}, undefined, 0);
+			await manager.connectServers(
+				{ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } },
+				{},
+				undefined,
+				0,
+			);
 			await until(manager, ready);
 			const connection = manager.getConnection("alpha")!;
 			// The synthetic fixture has no resources: its connection is told it has a watchable catalog, listed in-process.
@@ -435,7 +500,8 @@ describe("MCP status snapshot", () => {
 					const uri = link.attachment === a ? "synthetic://listed-on-A" : "synthetic://listed-on-B";
 					return Promise.resolve({ resources: [{ uri, name: "r" }] });
 				}
-				if (method === "subscriptions/listen") filters.push((params?.notifications as Record<string, unknown>)?.resourceSubscriptions);
+				if (method === "subscriptions/listen")
+					filters.push((params?.notifications as Record<string, unknown>)?.resourceSubscriptions);
 				return request(method, params as never, options as never);
 			}) as typeof link.request;
 			await listResources(connection); // the catalog of attachment A

@@ -350,7 +350,9 @@ describe("modern MCP client operations", () => {
 		if (spec.transport === "stdio") throw new Error("fixture is remote");
 
 		host.attachFailure = new Error("SYNTHETIC attach refused");
-		await rejectionOf(connection.transport.retarget({ ...spec, headers: { Authorization: "Bearer SYNTHETIC-another" } }));
+		await rejectionOf(
+			connection.transport.retarget({ ...spec, headers: { Authorization: "Bearer SYNTHETIC-another" } }),
+		);
 		host.attachFailure = undefined;
 		await connection.transport.retarget(spec);
 		const second = host.tunnel;

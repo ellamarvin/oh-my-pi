@@ -427,7 +427,11 @@ export const attachmentOf = (connection: MCPServerConnection): number | undefine
  * Await `work`, begun on `attachment`, as owned by it: once the link holds another attachment, its answer and its
  * rejection alike become {@link MCPAttachmentSuperseded}. A failure or abort while the attachment is still held stays as is.
  */
-async function onAttachment<T>(connection: MCPServerConnection, attachment: number | undefined, work: Promise<T>): Promise<T> {
+async function onAttachment<T>(
+	connection: MCPServerConnection,
+	attachment: number | undefined,
+	work: Promise<T>,
+): Promise<T> {
 	let value: T;
 	try {
 		value = await work;
@@ -457,7 +461,9 @@ function cachedCatalog<K extends CatalogField>(
  * resource watch may be built from. Undefined while the link is detached or when the cached catalog was listed on an
  * attachment since left (its replacement lists its own).
  */
-export function liveResources(connection: MCPServerConnection): { resources: MCPResource[]; attachment: number } | undefined {
+export function liveResources(
+	connection: MCPServerConnection,
+): { resources: MCPResource[]; attachment: number } | undefined {
 	const attachment = attachmentOf(connection);
 	if (attachment === undefined) return undefined;
 	const resources = cachedCatalog(connection, "resources", attachment);
@@ -817,7 +823,11 @@ async function watchResources(
 	const listens = (connection as ListeningConnection)[kListens];
 	if (!listens) throw new Error(`MCP server "${connection.name}" is not connected through the MCP host`);
 	// A pinned watch needs its exact live owner: the attachment it was built for, still held (not merely "none" either side).
-	if (options && "attachment" in options && (options.attachment === undefined || attachmentOf(connection) !== options.attachment)) {
+	if (
+		options &&
+		"attachment" in options &&
+		(options.attachment === undefined || attachmentOf(connection) !== options.attachment)
+	) {
 		throw new MCPAttachmentSuperseded(connection.name);
 	}
 	try {

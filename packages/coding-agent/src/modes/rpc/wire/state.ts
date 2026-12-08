@@ -46,7 +46,10 @@ export const stateDefs = {
 	McpSnapshot: doc(
 		{
 			sessionId: doc("string", "The session this snapshot describes; a host binds it to that session only."),
-			revision: doc("number.integer", "Counts changes of this process's snapshot, so a host can drop an older frame."),
+			revision: doc(
+				"number.integer",
+				"Counts changes of this process's snapshot, so a host can drop an older frame.",
+			),
 			settled: doc(
 				"boolean",
 				"The newest config load registered its servers. While false, an empty `servers` is unknown, not empty.",

@@ -563,7 +563,8 @@ export class MCPManager implements MCPManagerApi {
 				const upstream = this.#runtimes.get(name)?.state;
 				return {
 					name,
-					status: upstream === "failed" ? ("disconnected" as const) : upstream === "idle" ? ("idle" as const) : status,
+					status:
+						upstream === "failed" ? ("disconnected" as const) : upstream === "idle" ? ("idle" as const) : status,
 				};
 			});
 		return { settled: this.#serversKnown, servers };
@@ -842,7 +843,14 @@ export class MCPManager implements MCPManagerApi {
 			for (const [name, connection] of this.#connections) {
 				if (!connection.capabilities.resources?.subscribe) continue;
 				const owned = liveResources(connection);
-				if (owned) this.#subscribeAndTrack(name, connection, owned.resources.map(r => r.uri), notificationEpoch, owned.attachment);
+				if (owned)
+					this.#subscribeAndTrack(
+						name,
+						connection,
+						owned.resources.map(r => r.uri),
+						notificationEpoch,
+						owned.attachment,
+					);
 			}
 			return;
 		}
@@ -2092,7 +2100,9 @@ export class MCPManager implements MCPManagerApi {
 				throw new Error(`Server "${name}" was replaced during reconnection`);
 			}
 			void this.#loadServerResourcesAndPrompts(name, connection);
-			await this.#notifyOwnerToolsChanged().catch(error => logger.debug("MCP tools-changed handler failed", { error }));
+			await this.#notifyOwnerToolsChanged().catch(error =>
+				logger.debug("MCP tools-changed handler failed", { error }),
+			);
 			return { live: connection, attachment };
 		} catch (error) {
 			// Detach synchronously and close in the background so a slow close
