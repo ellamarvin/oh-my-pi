@@ -582,21 +582,28 @@ async function requestWithInput<T>(
 	);
 }
 
+/** The attachment each connection's cached tool list was listed on (`HostLink.attachment`; undefined for other transports). */
+const toolsListedOn = new WeakMap<MCPServerConnection, number | undefined>();
+const attachmentOf = (connection: MCPServerConnection): number | undefined =>
+	connection.transport instanceof HostLink ? connection.transport.attachment : undefined;
+
 /**
- * List tools from a connected server.
+ * List tools from a connected server. The cached list serves only the attachment it was listed on, and a listing
+ * that finishes after the link left that attachment is returned to its caller but never cached for the new one.
  */
 export async function listTools(
 	connection: MCPServerConnection,
 	options?: { signal?: AbortSignal },
 ): Promise<MCPToolDefinition[]> {
 	if (!connection.capabilities.tools) return [];
-	connection.tools ??= await listAll<MCPToolsListResult, MCPToolDefinition>(
-		connection,
-		"tools/list",
-		page => page.tools,
-		options,
-	);
-	return connection.tools;
+	const attachment = attachmentOf(connection);
+	if (connection.tools && toolsListedOn.get(connection) === attachment) return connection.tools;
+	const tools = await listAll<MCPToolsListResult, MCPToolDefinition>(connection, "tools/list", page => page.tools, options);
+	if (attachmentOf(connection) === attachment) {
+		connection.tools = tools;
+		toolsListedOn.set(connection, attachment);
+	}
+	return tools;
 }
 
 /**

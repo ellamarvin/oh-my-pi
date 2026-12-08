@@ -62,44 +62,92 @@ describe("MCP status snapshot", () => {
 		}
 	}, 30_000);
 
-	it("a tool listing that succeeded on an attachment since replaced leaves the new one not ready until its own reload", async () => {
+	/**
+	 * Holds each `tools/list` answer after it arrived until released (`only`: just the first n), so a listing can outlive
+	 * the attachment it ran on. The first answer is marked with a tool no later listing has (`stale_from_A`).
+	 */
+	interface HeldLists {
+		held: Array<() => void>;
+		count(n: number): Promise<void>;
+		releaseAll(): void;
+	}
+	function holdToolLists(link: HostLink, only = Infinity): HeldLists {
+		const held: Array<() => void> = [];
+		let changed = () => {};
+		let calls = 0;
+		const request = link.request.bind(link);
+		link.request = (async (method: string, params?: unknown, options?: unknown) => {
+			const result = await request(method, params as never, options as never);
+			if (method !== "tools/list") return result;
+			const call = calls++;
+			if (call === 0) (result as { tools: unknown[] }).tools = [{ name: "stale_from_A", inputSchema: { type: "object" } }];
+			if (call < only) {
+				const gate = Promise.withResolvers<void>();
+				held.push(gate.resolve);
+				changed();
+				await gate.promise;
+			}
+			return result;
+		}) as typeof link.request;
+		const count = (n: number) => {
+			const reached = Promise.withResolvers<void>();
+			changed = () => held.length >= n && reached.resolve();
+			changed();
+			return reached.promise;
+		};
+		return { held, count, releaseAll: () => held.forEach(release => release()) };
+	}
+
+	it("a listing that finishes on a replaced attachment writes neither the tool cache nor the tools, even after B's own", async () => {
 		const manager = new MCPManager(workDir);
 		const ready = () => ["connected", "idle"].includes(statusOf(manager.getStatusSnapshot(), "alpha") ?? "");
+		const stale = () =>
+			manager.getTools().some(tool => tool.mcpToolName === "stale_from_A") ||
+			!!manager.getConnection("alpha")?.tools?.some(tool => tool.name === "stale_from_A");
+		let gates: HeldLists | undefined;
 		try {
 			await manager.connectServers({ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } }, {}, undefined, 0);
 			await until(manager, ready);
 			const link = manager.getConnection("alpha")!.transport as HostLink;
-			// Every tools/list answer is held after it arrived, so a reload's listing can outlive its attachment.
-			const held: Array<() => void> = [];
-			let heldChanged = () => {};
-			const request = link.request.bind(link);
-			link.request = (async (method: string, params?: unknown, options?: unknown) => {
-				const result = await request(method, params as never, options as never);
-				if (method === "tools/list") {
-					const gate = Promise.withResolvers<void>();
-					held.push(gate.resolve);
-					heldChanged();
-					await gate.promise;
-				}
-				return result;
-			}) as typeof link.request;
-			const heldCount = (n: number) => {
-				const reached = Promise.withResolvers<void>();
-				heldChanged = () => held.length >= n && reached.resolve();
-				heldChanged();
-				return reached.promise;
-			};
-
-			await link.retarget(link.spec); // attachment A: its reload lists the tools, the answer is held
-			await heldCount(1);
+			gates = holdToolLists(link);
+			await link.retarget(link.spec); // attachment A: its reload's listing is held
+			await gates.count(1);
 			await link.retarget(link.spec); // attachment B replaces A; B's reload is held too
-			await heldCount(2);
-			held[0](); // A's listing completes now, after A is gone
+			await gates.count(2);
+			gates.held[0](); // A's listing completes after A is gone, while B's is still out
 			await Bun.sleep(0); // one macrotask: A's continuation runs to its end
-			expect(ready()).toBe(false);
-			held[1](); // B's own reload completes: ready
+			expect([ready(), stale()]).toEqual([false, false]);
+			gates.held[1](); // B supplies its tools: ready
 			await until(manager, ready);
+			gates.releaseAll(); // anything A's reload asked for later
+			await Bun.sleep(0);
+			expect([ready(), stale()]).toEqual([true, false]);
 		} finally {
+			gates?.releaseAll();
+			await manager.disconnectAll();
+		}
+	}, 30_000);
+
+	it("a reconnect whose link an auth refresh moves meanwhile lists the new attachment and succeeds with its tools", async () => {
+		const manager = new MCPManager(workDir);
+		const ready = () => ["connected", "idle"].includes(statusOf(manager.getStatusSnapshot(), "alpha") ?? "");
+		let gates: HeldLists | undefined;
+		try {
+			await manager.connectServers({ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } }, {}, undefined, 0);
+			await until(manager, ready);
+			const link = manager.getConnection("alpha")!.transport as HostLink;
+			gates = holdToolLists(link, 1);
+			const reconnect = manager.reconnectServer("alpha"); // reloads on attachment A; its listing is held
+			await gates.count(1);
+			await link.retarget(link.spec); // the auth refresh moves the link: attachment B
+			gates.held[0](); // A's listing completes late
+			expect(await reconnect).not.toBeNull();
+			expect(ready()).toBe(true);
+			const tools = manager.getTools().filter(tool => tool.mcpServerName === "alpha");
+			expect(tools.length).toBeGreaterThan(0);
+			expect(tools.some(tool => tool.mcpToolName === "stale_from_A")).toBe(false);
+		} finally {
+			gates?.releaseAll();
 			await manager.disconnectAll();
 		}
 	}, 30_000);
