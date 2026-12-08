@@ -180,6 +180,14 @@ export class HostLink implements MCPTransport {
 		return this.#attached !== undefined;
 	}
 
+	/**
+	 * The attachment the link holds, as a number that changes with every new one (a lost, retargeted or
+	 * re-taken attachment never comes back under the same number); undefined while detached.
+	 */
+	get attachment(): number | undefined {
+		return this.#attached ? this.#generation : undefined;
+	}
+
 	/** Whether the link lost its attachment and is taking a new one right now. */
 	get reattaching(): boolean {
 		return this.#retaking !== undefined;

@@ -62,6 +62,48 @@ describe("MCP status snapshot", () => {
 		}
 	}, 30_000);
 
+	it("a tool listing that succeeded on an attachment since replaced leaves the new one not ready until its own reload", async () => {
+		const manager = new MCPManager(workDir);
+		const ready = () => ["connected", "idle"].includes(statusOf(manager.getStatusSnapshot(), "alpha") ?? "");
+		try {
+			await manager.connectServers({ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } }, {}, undefined, 0);
+			await until(manager, ready);
+			const link = manager.getConnection("alpha")!.transport as HostLink;
+			// Every tools/list answer is held after it arrived, so a reload's listing can outlive its attachment.
+			const held: Array<() => void> = [];
+			let heldChanged = () => {};
+			const request = link.request.bind(link);
+			link.request = (async (method: string, params?: unknown, options?: unknown) => {
+				const result = await request(method, params as never, options as never);
+				if (method === "tools/list") {
+					const gate = Promise.withResolvers<void>();
+					held.push(gate.resolve);
+					heldChanged();
+					await gate.promise;
+				}
+				return result;
+			}) as typeof link.request;
+			const heldCount = (n: number) => {
+				const reached = Promise.withResolvers<void>();
+				heldChanged = () => held.length >= n && reached.resolve();
+				heldChanged();
+				return reached.promise;
+			};
+
+			await link.retarget(link.spec); // attachment A: its reload lists the tools, the answer is held
+			await heldCount(1);
+			await link.retarget(link.spec); // attachment B replaces A; B's reload is held too
+			await heldCount(2);
+			held[0](); // A's listing completes now, after A is gone
+			await Bun.sleep(0); // one macrotask: A's continuation runs to its end
+			expect(ready()).toBe(false);
+			held[1](); // B's own reload completes: ready
+			await until(manager, ready);
+		} finally {
+			await manager.disconnectAll();
+		}
+	}, 30_000);
+
 	it("RPC sends plain server names only: a URL, path or command never crosses, not even in part", () => {
 		const frames: unknown[] = [];
 		const status = createRpcMcpStatus(

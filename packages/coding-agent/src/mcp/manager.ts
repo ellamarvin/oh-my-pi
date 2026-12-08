@@ -125,6 +125,8 @@ export type MCPConfigLoader = (cwd: string, options?: LoadMCPConfigsOptions) => 
 type ToolLoadResult = {
 	connection: HostedMCPConnection;
 	serverTools: MCPToolDefinition[];
+	/** The link's attachment the tools were listed on (`HostLink.attachment`). */
+	attachment: number | undefined;
 };
 
 /**
@@ -1120,8 +1122,9 @@ export class MCPManager implements MCPManagerApi {
 
 			const toolsPromise = connectionPromise.then(async connection => {
 				try {
+					const attachment = connection.transport.attachment;
 					const serverTools = await listTools(connection);
-					return { connection, serverTools };
+					return { connection, serverTools, attachment };
 				} catch (error) {
 					// Detach and delete synchronously, then close in the background:
 					// awaiting the close here would keep
@@ -1139,10 +1142,11 @@ export class MCPManager implements MCPManagerApi {
 			connectionTasks.push({ name, config, tracked, toolsPromise, connectSignal });
 
 			const startupUpdate = toolsPromise
-				.then(async ({ connection, serverTools }) => {
+				.then(async ({ connection, serverTools, attachment }) => {
 					if (this.#pendingToolLoads.get(name) !== toolsPromise) return;
 					this.#pendingToolLoads.delete(name);
-					this.#publishServerTools(name, connection, serverTools);
+					// Listed on an attachment the link has since left: the reload on the new one publishes instead.
+					if (!this.#publishServerTools(name, connection, serverTools, attachment)) return;
 					await this.#notifyOwnerToolsChanged();
 
 					notify({ type: "connected", serverName: name });
@@ -1203,10 +1207,10 @@ export class MCPManager implements MCPManagerApi {
 				if (task.tracked.status === "fulfilled") {
 					const value = task.tracked.value;
 					if (!value) continue;
-					const { connection, serverTools } = value;
+					const { connection, serverTools, attachment } = value;
 					connectedServers.add(name);
-					// The startup update publishes them too; a disconnect in between already dropped the server.
-					if (this.#connections.get(name) === connection) this.#publishServerTools(name, connection, serverTools);
+					// The startup update publishes them too; a disconnect or a new attachment in between makes this a no-op.
+					this.#publishServerTools(name, connection, serverTools, attachment);
 				} else if (task.tracked.status === "rejected") {
 					// disconnectAll aborted this handshake inside the startup window: torn down, not failed.
 					if (isAbortedHandshake(task.connectSignal, task.tracked.reason)) continue;
@@ -1858,24 +1862,36 @@ export class MCPManager implements MCPManagerApi {
 	 */
 	async #reloadServer(name: string, connection: HostedMCPConnection, signal?: AbortSignal): Promise<void> {
 		this.#ready.delete(name);
+		const attachment = connection.transport.attachment;
 		await discoverServer(connection, { signal });
 		const serverTools = await listTools(connection, { signal });
-		if (this.#connections.get(name) !== connection) return;
-		this.#publishServerTools(name, connection, serverTools);
+		if (!this.#publishServerTools(name, connection, serverTools, attachment)) return;
 		this.#notifyOwnerToolsChanged().catch(error => logger.debug("MCP tools-changed handler failed", { error }));
 		// A listing begun before the reload describes what the server offered then.
 		this.#pendingResourceRefresh.delete(name);
 		void this.#loadServerResourcesAndPrompts(name, connection);
 	}
 
-	/** Register `serverTools` as what `name` offers on its current attachment; the server is ready from here. */
-	#publishServerTools(name: string, connection: MCPServerConnection, serverTools: MCPToolDefinition[]): void {
+	/**
+	 * Register `serverTools` as what `name` offers; the server is ready from here. Only when they were
+	 * listed on the attachment the registered connection's link holds now: a listing that finished on an
+	 * attachment since lost or replaced changes neither the tools nor readiness. Returns whether it did.
+	 */
+	#publishServerTools(
+		name: string,
+		connection: HostedMCPConnection,
+		serverTools: MCPToolDefinition[],
+		attachment: number | undefined,
+	): boolean {
+		if (attachment === undefined || this.#connections.get(name) !== connection) return false;
+		if (connection.transport.attachment !== attachment) return false;
 		const reconnect: MCPReconnect = options => this.reconnectServer(name, options);
 		this.#replaceServerTools(
 			name,
 			MCPTool.fromTools(connection, serverTools, reconnect, this.#observeToolCall(name)),
 		);
 		this.#ready.add(name);
+		return true;
 	}
 
 	/**
@@ -2002,8 +2018,9 @@ export class MCPManager implements MCPManagerApi {
 		this.#connections.set(name, connection);
 		this.#wireLink(name, connection);
 		try {
+			const attachment = connection.transport.attachment;
 			const serverTools = await listTools(connection, { signal: scope.signal });
-			this.#publishServerTools(name, connection, serverTools);
+			this.#publishServerTools(name, connection, serverTools, attachment);
 			this.#notifyOwnerToolsChanged().catch(error => logger.debug("MCP tools-changed handler failed", { error }));
 			void this.#loadServerResourcesAndPrompts(name, connection);
 			return connection;
