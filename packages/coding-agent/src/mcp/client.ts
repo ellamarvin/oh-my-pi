@@ -270,6 +270,12 @@ class ConnectionListens {
 
 	/** @throws when the stream ends before the host acknowledges it. */
 	async #open(filter: MCPSubscriptionFilter): Promise<Listen> {
+		// Pinned to the attachment it starts on: a filter (the watched URIs among them) is never sent on a replacement,
+		// which opens its own streams (`reopen`). Detached, there is no attachment to pin to: nothing is sent.
+		const attachment = this.#transport instanceof HostLink ? this.#transport.attachment : undefined;
+		if (this.#transport instanceof HostLink && attachment === undefined) {
+			throw new Error(`MCP server "${this.#name}" is not attached; its streams open again on the next attachment`);
+		}
 		const controller = new AbortController();
 		const acknowledged = Promise.withResolvers<MCPSubscriptionFilter>();
 		const listen: Listen = {
@@ -287,9 +293,6 @@ class ConnectionListens {
 			acknowledged.reject(error);
 			this.#ended(listen);
 		};
-		// Pinned to the attachment it starts on: a filter (the watched URIs among them) is never sent on a replacement,
-		// which opens its own streams (`reopen`).
-		const attachment = this.#transport instanceof HostLink ? this.#transport.attachment : undefined;
 		this.#transport
 			.request(
 				"subscriptions/listen",
@@ -447,6 +450,18 @@ function cachedCatalog<K extends CatalogField>(
 ): MCPServerConnection[K] | undefined {
 	const listedOn = catalogsListedOn.get(connection);
 	return listedOn?.has(field) && listedOn.get(field) === attachment ? connection[field] : undefined;
+}
+
+/**
+ * The resource catalog listed on the attachment `connection`'s link holds now, with that attachment: the only catalog a
+ * resource watch may be built from. Undefined while the link is detached or when the cached catalog was listed on an
+ * attachment since left (its replacement lists its own).
+ */
+export function liveResources(connection: MCPServerConnection): { resources: MCPResource[]; attachment: number } | undefined {
+	const attachment = attachmentOf(connection);
+	if (attachment === undefined) return undefined;
+	const resources = cachedCatalog(connection, "resources", attachment);
+	return resources ? { resources, attachment } : undefined;
 }
 
 /** Cache `value` as `field`, listed on `attachment`. @throws MCPAttachmentSuperseded when the link holds another one. */
@@ -801,7 +816,8 @@ async function watchResources(
 	if (uris.length === 0 || !connection.capabilities.resources?.subscribe) return;
 	const listens = (connection as ListeningConnection)[kListens];
 	if (!listens) throw new Error(`MCP server "${connection.name}" is not connected through the MCP host`);
-	if (options && "attachment" in options && attachmentOf(connection) !== options.attachment) {
+	// A pinned watch needs its exact live owner: the attachment it was built for, still held (not merely "none" either side).
+	if (options && "attachment" in options && (options.attachment === undefined || attachmentOf(connection) !== options.attachment)) {
 		throw new MCPAttachmentSuperseded(connection.name);
 	}
 	try {

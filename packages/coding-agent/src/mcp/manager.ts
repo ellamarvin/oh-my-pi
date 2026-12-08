@@ -21,6 +21,7 @@ import {
 	listResources,
 	listResourceTemplates,
 	listTools,
+	liveResources,
 	MAX_ATTACHMENT_LOADS,
 	MCP_DEFAULT_IDLE_MS,
 	MCPAttachmentSuperseded,
@@ -791,9 +792,17 @@ export class MCPManager implements MCPManagerApi {
 		}
 	}
 
-	#subscribeAndTrack(name: string, connection: MCPServerConnection, uris: string[], notificationEpoch: number): void {
-		void subscribeToResources(connection, uris)
+	/** Watch `uris`, listed on `attachment` of `connection`'s link, and track them only while that is still the live owner. */
+	#subscribeAndTrack(
+		name: string,
+		connection: HostedMCPConnection,
+		uris: string[],
+		notificationEpoch: number,
+		attachment: number,
+	): void {
+		void subscribeToResources(connection, uris, { attachment })
 			.then(() => {
+				if (this.#connections.get(name) !== connection || connection.transport.attachment !== attachment) return;
 				const action = resolveSubscriptionPostAction(
 					this.#notificationsEnabled,
 					this.#notificationsEpoch,
@@ -827,12 +836,13 @@ export class MCPManager implements MCPManagerApi {
 		const notificationEpoch = this.#notificationsEpoch;
 
 		if (enabled) {
-			// Subscribe to all connected servers that support it
+			// Subscribe to all connected servers that support it, from the resource catalog of the attachment each link holds
+			// now. A link that is detached, or whose catalog was listed on an attachment since left, is skipped: its
+			// replacement's reload lists its own catalog and subscribes from it.
 			for (const [name, connection] of this.#connections) {
-				if (connection.capabilities.resources?.subscribe && connection.resources) {
-					const uris = connection.resources.map(r => r.uri);
-					this.#subscribeAndTrack(name, connection, uris, notificationEpoch);
-				}
+				if (!connection.capabilities.resources?.subscribe) continue;
+				const owned = liveResources(connection);
+				if (owned) this.#subscribeAndTrack(name, connection, owned.resources.map(r => r.uri), notificationEpoch, owned.attachment);
 			}
 			return;
 		}
@@ -1812,9 +1822,23 @@ export class MCPManager implements MCPManagerApi {
 			const loaded = connection
 				? { live: connection, attachment: await this.#relinkServer(name, connection, config, options) }
 				: await this.#connectAndWireServer(name, config, source, reconnectEpoch);
+			const { live } = loaded;
+			let { attachment } = loaded;
+			// The link took another attachment while this reconnect ran (an auth refresh during the owner's callbacks): its
+			// re-attach handler left the load to this reconnect (#linkReattached), so load it here, within the same bound.
+			const signal = this.#serverScopes.get(name)?.signal ?? this.#connectAbort.signal;
+			for (
+				let attempt = 1;
+				attempt < MAX_ATTACHMENT_LOADS &&
+				attachment !== null &&
+				this.#connections.get(name) === live &&
+				live.transport.attachment !== attachment;
+				attempt++
+			) {
+				attachment = await this.#reloadServer(name, live, signal);
+			}
 			// Success only while that very connection is registered and its link still holds that attachment: when it was
 			// replaced or disconnected meanwhile (a callback may do that), the replacement reports, not this reconnect.
-			const { live, attachment } = loaded;
 			if (attachment === null || this.#connections.get(name) !== live || live.transport.attachment !== attachment)
 				return null;
 			logger.debug("MCP reconnected", { path: `mcp:${name}`, tools: live.tools?.length ?? 0 });

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { MCPAttachmentSuperseded, subscribeToResources } from "@oh-my-pi/pi-coding-agent/mcp/client";
+import { listResources, MCPAttachmentSuperseded, subscribeToResources } from "@oh-my-pi/pi-coding-agent/mcp/client";
 import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
 import { MCPManager, type MCPStatusSnapshot } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { createRpcMcpStatus } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mcp";
@@ -375,6 +375,75 @@ describe("MCP status snapshot", () => {
 			});
 			expect(await manager.reconnectServer("alpha")).toBeNull();
 			expect(connected).toEqual([]);
+		} finally {
+			await manager.disconnectAll();
+		}
+	}, 30_000);
+
+	it("a retake during a reconnect's tools-changed callback is loaded by that reconnect, once, and it then succeeds", async () => {
+		const manager = new MCPManager(workDir);
+		const ready = () => ["connected", "idle"].includes(statusOf(manager.getStatusSnapshot(), "alpha") ?? "");
+		const failures: string[] = [];
+		try {
+			await manager.connectServers({ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } }, {}, undefined, 0);
+			await until(manager, ready);
+			const link = manager.getConnection("alpha")!.transport as HostLink;
+			const request = link.request.bind(link);
+			const discoveredOn: Array<number | undefined> = [];
+			link.request = ((method: string, params?: unknown, options?: unknown) => {
+				if (method === "server/discover") discoveredOn.push(link.attachment);
+				return request(method, params as never, options as never);
+			}) as typeof link.request;
+			manager.addConnectionStatusListener(event => {
+				if (event.type === "failed") failures.push(event.serverName);
+			});
+			let armed = true;
+			manager.setOnToolsChanged(async () => {
+				if (!armed) return;
+				armed = false;
+				// An auth refresh moves the link while the reconnect waits on this callback; its re-attach defers to the reconnect.
+				await link.retarget(link.spec);
+			});
+			const reconnected = await manager.reconnectServer("alpha");
+			expect(reconnected).not.toBeNull();
+			expect(ready()).toBe(true);
+			expect(manager.getTools().some(tool => tool.mcpServerName === "alpha")).toBe(true);
+			// One discovery on the reconnect's attachment, then exactly one on the one the retake took: no duplicate reload.
+			expect(discoveredOn.length).toBe(2);
+			expect(discoveredOn[1]).toBe(link.attachment);
+			expect(failures).toEqual([]);
+		} finally {
+			await manager.disconnectAll();
+		}
+	}, 30_000);
+
+	it("enabling resource notifications during a retake never watches the old catalog's resources", async () => {
+		const manager = new MCPManager(workDir);
+		const ready = () => ["connected", "idle"].includes(statusOf(manager.getStatusSnapshot(), "alpha") ?? "");
+		try {
+			await manager.connectServers({ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } }, {}, undefined, 0);
+			await until(manager, ready);
+			const connection = manager.getConnection("alpha")!;
+			// The synthetic fixture has no resources: its connection is told it has a watchable catalog, listed in-process.
+			connection.capabilities = { ...connection.capabilities, resources: { subscribe: true } };
+			const link = connection.transport as HostLink;
+			const request = link.request.bind(link);
+			const filters: unknown[] = [];
+			const a = link.attachment;
+			link.request = ((method: string, params?: Record<string, unknown>, options?: unknown) => {
+				if (method === "resources/list") {
+					const uri = link.attachment === a ? "synthetic://listed-on-A" : "synthetic://listed-on-B";
+					return Promise.resolve({ resources: [{ uri, name: "r" }] });
+				}
+				if (method === "subscriptions/listen") filters.push((params?.notifications as Record<string, unknown>)?.resourceSubscriptions);
+				return request(method, params as never, options as never);
+			}) as typeof link.request;
+			await listResources(connection); // the catalog of attachment A
+			const moving = link.retarget(link.spec); // detached while B is taken
+			manager.setNotificationsEnabled(true);
+			await moving;
+			await Bun.sleep(50);
+			expect(filters.flat().filter(Boolean)).not.toContain("synthetic://listed-on-A");
 		} finally {
 			await manager.disconnectAll();
 		}
