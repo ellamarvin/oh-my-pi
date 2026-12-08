@@ -70,7 +70,7 @@ import { MCPNotificationMethods } from "./types";
 export type MCPStatusSnapshot = {
 	/** The newest config load registered its servers. Until then the list may still grow, so an empty list is unknown rather than empty. */
 	settled: boolean;
-	servers: Array<{ name: string; status: "connected" | "connecting" | "disconnected" }>;
+	servers: Array<{ name: string; status: "connected" | "idle" | "connecting" | "disconnected" }>;
 };
 
 /** A Set that reports every change of its contents, so status readers need not poll. */
@@ -551,8 +551,14 @@ export class MCPManager implements MCPManagerApi {
 			.sort()
 			.map(name => {
 				const status = this.getConnectionStatus(name);
-				const failed = status === "connected" && this.#runtimes.get(name)?.state === "failed";
-				return { name, status: failed ? ("disconnected" as const) : status };
+				if (status !== "connected") return { name, status };
+				// The link is attached and ready; the host's report on this attachment says whether its
+				// upstream runs (or is starting), was stopped on purpose until the next request, or failed.
+				const upstream = this.#runtimes.get(name)?.state;
+				return {
+					name,
+					status: upstream === "failed" ? ("disconnected" as const) : upstream === "idle" ? ("idle" as const) : status,
+				};
 			});
 		return { settled: this.#serversKnown, servers };
 	}
@@ -1959,7 +1965,15 @@ export class MCPManager implements MCPManagerApi {
 			this.#emitConnectionStatus({ type: "reconnecting", serverName: name });
 			void this.reconnectServer(name);
 		};
-		connection.transport.onStateChange = () => this.#statusChanged();
+		connection.transport.onStateChange = () => {
+			// A lost or replaced attachment is not ready, and the host's reports about it are over:
+			// only a reload on the new attachment, and that attachment's own reports, count again.
+			if (!connection.transport.connected && this.#connections.get(name) === connection) {
+				this.#ready.delete(name);
+				this.#runtimes.delete(name);
+			}
+			this.#statusChanged();
+		};
 	}
 
 	/** Establish a new connection to a server, wire handlers, load tools. */

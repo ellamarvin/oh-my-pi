@@ -39,8 +39,8 @@ export const stateDefs = {
 	TodoPhase: { name: "string", tasks: "TodoItem[]" },
 	ContextUsage: { tokens: "number.integer", contextWindow: "number.integer", percent: "number" },
 	McpServerStatus: doc(
-		"'connected' | 'connecting' | 'disconnected'",
-		"`connected` only while the server's link is attached, its tools were loaded on that attachment and the host has not reported its upstream failed since; a disconnected server can keep its tools registered.",
+		"'connected' | 'idle' | 'connecting' | 'disconnected'",
+		"`connected` only while the server's link is attached, its tools were loaded on that attachment (a lost or replaced one never counts) and the host reports its upstream running or starting; `idle`: the same, but the host stopped the upstream on purpose and starts it on the next request; a disconnected server can keep its tools registered.",
 	),
 	McpServer: { name: "string", status: "McpServerStatus" },
 	McpSnapshot: doc(

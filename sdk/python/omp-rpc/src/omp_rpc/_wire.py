@@ -129,9 +129,9 @@ _SUBAGENT_STATUS_VALUES: Final[frozenset[str]] = frozenset({"pending", "running"
 _decode_subagent_status = cast("Decoder[SubagentStatus]", literal(_SUBAGENT_STATUS_VALUES))
 
 
-McpServerStatus: TypeAlias = Literal["connected", "connecting", "disconnected"]
-"""`connected` only while the server's link is attached, its tools were loaded on that attachment and the host has not reported its upstream failed since; a disconnected server can keep its tools registered."""
-_MCP_SERVER_STATUS_VALUES: Final[frozenset[str]] = frozenset({"connected", "connecting", "disconnected"})
+McpServerStatus: TypeAlias = Literal["connected", "idle", "connecting", "disconnected"]
+"""`connected` only while the server's link is attached, its tools were loaded on that attachment (a lost or replaced one never counts) and the host reports its upstream running or starting; `idle`: the same, but the host stopped the upstream on purpose and starts it on the next request; a disconnected server can keep its tools registered."""
+_MCP_SERVER_STATUS_VALUES: Final[frozenset[str]] = frozenset({"connected", "idle", "connecting", "disconnected"})
 _decode_mcp_server_status = cast("Decoder[McpServerStatus]", literal(_MCP_SERVER_STATUS_VALUES))
 
 

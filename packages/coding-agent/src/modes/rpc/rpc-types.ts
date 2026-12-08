@@ -239,7 +239,7 @@ export interface RpcSessionState {
 	mcp?: RpcMcpSnapshot;
 }
 
-export type RpcMcpServerStatus = "connected" | "connecting" | "disconnected";
+export type RpcMcpServerStatus = "connected" | "idle" | "connecting" | "disconnected";
 
 /** Read-only MCP status of one session: names and enumerated states, never an endpoint, tool or error detail. */
 export interface RpcMcpSnapshot {

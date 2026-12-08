@@ -2237,11 +2237,12 @@ func (v *ContextUsage) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
-// `connected` only while the server's link is attached, its tools were loaded on that attachment and the host has not reported its upstream failed since; a disconnected server can keep its tools registered.
+// `connected` only while the server's link is attached, its tools were loaded on that attachment (a lost or replaced one never counts) and the host reports its upstream running or starting; `idle`: the same, but the host stopped the upstream on purpose and starts it on the next request; a disconnected server can keep its tools registered.
 type McpServerStatus string
 
 const (
 	McpServerStatusConnected    McpServerStatus = "connected"
+	McpServerStatusIdle         McpServerStatus = "idle"
 	McpServerStatusConnecting   McpServerStatus = "connecting"
 	McpServerStatusDisconnected McpServerStatus = "disconnected"
 )
@@ -2252,7 +2253,7 @@ func (v *McpServerStatus) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch value := McpServerStatus(s); value {
-	case McpServerStatusConnected, McpServerStatusConnecting, McpServerStatusDisconnected:
+	case McpServerStatusConnected, McpServerStatusIdle, McpServerStatusConnecting, McpServerStatusDisconnected:
 		*v = value
 		return nil
 	}

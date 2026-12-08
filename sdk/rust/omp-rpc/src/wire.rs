@@ -2959,11 +2959,13 @@ pub struct ContextUsage {
 	pub percent: f64,
 }
 
-/// `connected` only while the server's link is attached, its tools were loaded on that attachment and the host has not reported its upstream failed since; a disconnected server can keep its tools registered.
+/// `connected` only while the server's link is attached, its tools were loaded on that attachment (a lost or replaced one never counts) and the host reports its upstream running or starting; `idle`: the same, but the host stopped the upstream on purpose and starts it on the next request; a disconnected server can keep its tools registered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum McpServerStatus {
 	#[serde(rename = "connected")]
 	Connected,
+	#[serde(rename = "idle")]
+	Idle,
 	#[serde(rename = "connecting")]
 	Connecting,
 	#[serde(rename = "disconnected")]
@@ -2975,6 +2977,7 @@ impl McpServerStatus {
 	pub fn as_str(self) -> &'static str {
 		match self {
 			Self::Connected => "connected",
+			Self::Idle => "idle",
 			Self::Connecting => "connecting",
 			Self::Disconnected => "disconnected",
 		}

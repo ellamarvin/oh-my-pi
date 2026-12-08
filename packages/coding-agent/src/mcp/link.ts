@@ -561,6 +561,8 @@ export class HostLink implements MCPTransport {
 					);
 					return;
 				}
+				// An upstream status sent on an attachment the link has since left describes that one only.
+				if (message.method === MCP_STATUS_METHOD && attached !== this.#attached) return;
 				this.#notified(message.method, message.params);
 				return;
 			}

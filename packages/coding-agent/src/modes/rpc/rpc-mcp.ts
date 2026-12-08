@@ -8,8 +8,11 @@ import type { RpcMcpSnapshot, RpcMcpUpdateFrame } from "./rpc-types";
 
 /** Servers a snapshot lists; the rest are only counted. */
 export const MAX_MCP_SERVERS = 64;
-/** A longer name is never listed, only counted. */
-const MAX_NAME_LENGTH = 64;
+/**
+ * A name crosses only as a plain label: letters, digits, `.`, `_`, `-`, at most 64. A configured name
+ * that is a URL, path, command or anything else is never sent, not even in part; it is only counted.
+ */
+const PLAIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 interface McpStatusSource {
 	getStatusSnapshot(): MCPStatusSnapshot;
@@ -34,7 +37,7 @@ export function createRpcMcpStatus(
 	const current = (): RpcMcpSnapshot | undefined => {
 		if (!manager) return undefined;
 		const { settled, servers } = manager.getStatusSnapshot();
-		const listed = servers.filter(server => server.name.length <= MAX_NAME_LENGTH).slice(0, MAX_MCP_SERVERS);
+		const listed = servers.filter(server => PLAIN_NAME.test(server.name)).slice(0, MAX_MCP_SERVERS);
 		const omitted = servers.length - listed.length;
 		const id = sessionId();
 		const next = JSON.stringify([id, settled, listed, omitted]);
