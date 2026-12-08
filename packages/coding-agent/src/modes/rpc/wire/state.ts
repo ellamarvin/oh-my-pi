@@ -38,6 +38,24 @@ export const stateDefs = {
 	},
 	TodoPhase: { name: "string", tasks: "TodoItem[]" },
 	ContextUsage: { tokens: "number.integer", contextWindow: "number.integer", percent: "number" },
+	McpServerStatus: doc(
+		"'connected' | 'connecting' | 'disconnected'",
+		"`connected` only while the server's link is attached, its tools were loaded on that attachment and the host has not reported its upstream failed since; a disconnected server can keep its tools registered.",
+	),
+	McpServer: { name: "string", status: "McpServerStatus" },
+	McpSnapshot: doc(
+		{
+			sessionId: doc("string", "The session this snapshot describes; a host binds it to that session only."),
+			revision: doc("number.integer", "Counts changes of this process's snapshot, so a host can drop an older frame."),
+			settled: doc(
+				"boolean",
+				"The newest config load registered its servers. While false, an empty `servers` is unknown, not empty.",
+			),
+			servers: doc("McpServer[]", "Servers by name, at most 64; names and enumerated states only."),
+			"omitted?": doc("number.integer", "Servers left out of `servers` because they exceed the bound."),
+		},
+		"Read-only MCP connection status of the session: never a connect, probe or config load, and no endpoint, tool or error detail.",
+	),
 	QueuedMessagesState: doc(
 		{
 			steering: "string[]",
@@ -153,6 +171,7 @@ export const stateDefs = {
 		dumpTools: absentAs("ToolDescriptor[]", []),
 		"contextUsage?": "ContextUsage",
 		goal: absentAs(doc("GoalModeState | null", "Current goal mode; null when the session has no goal."), null),
+		"mcp?": doc("McpSnapshot", "MCP connection status; absent when the session has no MCP manager."),
 	},
 
 	BashResult: {

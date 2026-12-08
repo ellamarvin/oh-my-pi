@@ -129,6 +129,12 @@ _SUBAGENT_STATUS_VALUES: Final[frozenset[str]] = frozenset({"pending", "running"
 _decode_subagent_status = cast("Decoder[SubagentStatus]", literal(_SUBAGENT_STATUS_VALUES))
 
 
+McpServerStatus: TypeAlias = Literal["connected", "connecting", "disconnected"]
+"""`connected` only while the server's link is attached, its tools were loaded on that attachment and the host has not reported its upstream failed since; a disconnected server can keep its tools registered."""
+_MCP_SERVER_STATUS_VALUES: Final[frozenset[str]] = frozenset({"connected", "connecting", "disconnected"})
+_decode_mcp_server_status = cast("Decoder[McpServerStatus]", literal(_MCP_SERVER_STATUS_VALUES))
+
+
 SlowModeScope: TypeAlias = Literal["session", "global"]
 """Where `/slow` lives: persisted config shared by every session, or this session's flex tier."""
 _SLOW_MODE_SCOPE_VALUES: Final[frozenset[str]] = frozenset({"session", "global"})
@@ -581,6 +587,27 @@ class ContextUsage:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class McpServer:
+    name: str
+    status: McpServerStatus
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class McpSnapshot:
+    """Read-only MCP connection status of the session: never a connect, probe or config load, and no endpoint, tool or error detail."""
+    session_id: str
+    """The session this snapshot describes; a host binds it to that session only."""
+    revision: int
+    """Counts changes of this process's snapshot, so a host can drop an older frame."""
+    settled: bool
+    """The newest config load registered its servers. While false, an empty `servers` is unknown, not empty."""
+    servers: tuple[McpServer, ...]
+    """Servers by name, at most 64; names and enumerated states only."""
+    omitted: int | None = None
+    """Servers left out of `servers` because they exceed the bound."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class QueuedMessagesState:
     """Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it."""
     steering: tuple[str, ...]
@@ -688,6 +715,8 @@ class SessionState:
     context_usage: ContextUsage | None = None
     goal: GoalModeState | None = None
     """Current goal mode; null when the session has no goal."""
+    mcp: McpSnapshot | None = None
+    """MCP connection status; absent when the session has no MCP manager."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1535,6 +1564,13 @@ class ConfigUpdateEvent:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class McpUpdateEvent:
+    """The session's MCP connection status changed (a connect, a disconnect, a reconnect or the first config load)."""
+    type: Literal["mcp_update"] = "mcp_update"
+    mcp: McpSnapshot
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class RpcFrameErrorEvent:
     """An event could not fit within the transport limits and was dropped."""
     type: Literal["rpc_frame_error"] = "rpc_frame_error"
@@ -1810,7 +1846,7 @@ RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | Tu
 """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
 
 
-RpcNotification: TypeAlias = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent | UnknownNotification
+RpcNotification: TypeAlias = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | McpUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent | UnknownNotification
 """Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`."""
 
 
@@ -2054,6 +2090,25 @@ def parse_context_usage(value: object, path: str = "ContextUsage") -> ContextUsa
     )
 
 
+def parse_mcp_server(value: object, path: str = "McpServer") -> McpServer:
+    payload = expect_object(value, path)
+    return McpServer(
+        name=required(payload, "name", decode_str, path),
+        status=required(payload, "status", _decode_mcp_server_status, path),
+    )
+
+
+def parse_mcp_snapshot(value: object, path: str = "McpSnapshot") -> McpSnapshot:
+    payload = expect_object(value, path)
+    return McpSnapshot(
+        session_id=required(payload, "sessionId", decode_str, path),
+        revision=required(payload, "revision", decode_int, path),
+        settled=required(payload, "settled", decode_bool, path),
+        servers=required(payload, "servers", array(parse_mcp_server), path),
+        omitted=optional(payload, "omitted", decode_int, path),
+    )
+
+
 def parse_queued_messages_state(value: object, path: str = "QueuedMessagesState") -> QueuedMessagesState:
     payload = expect_object(value, path)
     return QueuedMessagesState(
@@ -2156,6 +2211,7 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         dump_tools=defaulted(payload, "dumpTools", array(parse_tool_descriptor), path, ()),
         context_usage=optional(payload, "contextUsage", parse_context_usage, path),
         goal=defaulted(payload, "goal", nullable(parse_goal_mode_state), path, None),
+        mcp=optional(payload, "mcp", parse_mcp_snapshot, path),
     )
 
 
@@ -3089,6 +3145,14 @@ def parse_config_update_event(value: object, path: str = "ConfigUpdateEvent") ->
     )
 
 
+def parse_mcp_update_event(value: object, path: str = "McpUpdateEvent") -> McpUpdateEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["mcp_update"]]', literal(frozenset({"mcp_update"}))), path)
+    return McpUpdateEvent(
+        mcp=required(payload, "mcp", parse_mcp_snapshot, path),
+    )
+
+
 def parse_rpc_frame_error_event(value: object, path: str = "RpcFrameErrorEvent") -> RpcFrameErrorEvent:
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["rpc_frame_error"]]', literal(frozenset({"rpc_frame_error"}))), path)
@@ -3457,6 +3521,7 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
         "command_output": parse_command_output_event,
         "session_info_update": parse_session_info_update_event,
         "config_update": parse_config_update_event,
+        "mcp_update": parse_mcp_update_event,
         "rpc_frame_error": parse_rpc_frame_error_event,
         "agent_start": parse_rpc_agent_event,
         "agent_end": parse_rpc_agent_event,
@@ -4054,6 +4119,10 @@ class WireClient:
         """Subscribe to `config_update`: A builtin slash command changed the model configuration."""
         return self._listen("config_update", listener)
 
+    def on_mcp_update(self, listener: Callable[[McpUpdateEvent], None]) -> Callable[[], None]:
+        """Subscribe to `mcp_update`: The session's MCP connection status changed (a connect, a disconnect, a reconnect or the first config load)."""
+        return self._listen("mcp_update", listener)
+
     def on_rpc_frame_error(self, listener: Callable[[RpcFrameErrorEvent], None]) -> Callable[[], None]:
         """Subscribe to `rpc_frame_error`: An event could not fit within the transport limits and was dropped."""
         return self._listen("rpc_frame_error", listener)
@@ -4299,6 +4368,10 @@ __all__ = [
     "LogoutResult",
     "ManualCompactionEndEvent",
     "ManualCompactionStartEvent",
+    "McpServer",
+    "McpServerStatus",
+    "McpSnapshot",
+    "McpUpdateEvent",
     "MessageContent",
     "MessageEndEvent",
     "MessageStartEvent",
@@ -4491,6 +4564,9 @@ __all__ = [
     "parse_logout_result",
     "parse_manual_compaction_end_event",
     "parse_manual_compaction_start_event",
+    "parse_mcp_server",
+    "parse_mcp_snapshot",
+    "parse_mcp_update_event",
     "parse_message_end_event",
     "parse_message_start_event",
     "parse_message_update_event",

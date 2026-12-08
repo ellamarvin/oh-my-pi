@@ -2455,6 +2455,65 @@
 				"percent"
 			]
 		},
+		"McpServerStatus": {
+			"enum": [
+				"connected",
+				"connecting",
+				"disconnected"
+			],
+			"type": "string",
+			"description": "`connected` only while the server's link is attached, its tools were loaded on that attachment and the host has not reported its upstream failed since; a disconnected server can keep its tools registered."
+		},
+		"McpServer": {
+			"type": "object",
+			"properties": {
+				"name": {
+					"type": "string"
+				},
+				"status": {
+					"$ref": "#/$defs/McpServerStatus"
+				}
+			},
+			"required": [
+				"name",
+				"status"
+			]
+		},
+		"McpSnapshot": {
+			"type": "object",
+			"properties": {
+				"sessionId": {
+					"type": "string",
+					"description": "The session this snapshot describes; a host binds it to that session only."
+				},
+				"revision": {
+					"type": "integer",
+					"description": "Counts changes of this process's snapshot, so a host can drop an older frame."
+				},
+				"settled": {
+					"type": "boolean",
+					"description": "The newest config load registered its servers. While false, an empty `servers` is unknown, not empty."
+				},
+				"servers": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/McpServer"
+					},
+					"description": "Servers by name, at most 64; names and enumerated states only."
+				},
+				"omitted": {
+					"type": "integer",
+					"description": "Servers left out of `servers` because they exceed the bound."
+				}
+			},
+			"required": [
+				"sessionId",
+				"revision",
+				"settled",
+				"servers"
+			],
+			"description": "Read-only MCP connection status of the session: never a connect, probe or config load, and no endpoint, tool or error detail."
+		},
 		"QueuedMessagesState": {
 			"type": "object",
 			"properties": {
@@ -2812,6 +2871,10 @@
 					],
 					"description": "Current goal mode; null when the session has no goal.",
 					"default": null
+				},
+				"mcp": {
+					"$ref": "#/$defs/McpSnapshot",
+					"description": "MCP connection status; absent when the session has no MCP manager."
 				}
 			},
 			"required": [
@@ -5273,6 +5336,22 @@
 			],
 			"description": "A builtin slash command changed the model configuration."
 		},
+		"McpUpdateEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "mcp_update"
+				},
+				"mcp": {
+					"$ref": "#/$defs/McpSnapshot"
+				}
+			},
+			"required": [
+				"type",
+				"mcp"
+			],
+			"description": "The session's MCP connection status changed (a connect, a disconnect, a reconnect or the first config load)."
+		},
 		"RpcFrameErrorEvent": {
 			"type": "object",
 			"properties": {
@@ -6356,6 +6435,9 @@
 				},
 				{
 					"$ref": "#/$defs/ConfigUpdateEvent"
+				},
+				{
+					"$ref": "#/$defs/McpUpdateEvent"
 				},
 				{
 					"$ref": "#/$defs/RpcFrameErrorEvent"

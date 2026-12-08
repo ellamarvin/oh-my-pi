@@ -140,6 +140,10 @@ export const frameDefs = {
 		{ type: "'config_update'", "model?": "ModelInfo", "thinkingLevel?": "ThinkingLevel" },
 		"A builtin slash command changed the model configuration.",
 	),
+	McpUpdateEvent: doc(
+		{ type: "'mcp_update'", mcp: "McpSnapshot" },
+		"The session's MCP connection status changed (a connect, a disconnect, a reconnect or the first config load).",
+	),
 	RpcFrameErrorEvent: doc(
 		{ type: "'rpc_frame_error'", "originalType?": "string", error: "string" },
 		"An event could not fit within the transport limits and was dropped.",

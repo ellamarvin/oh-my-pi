@@ -2237,6 +2237,82 @@ func (v *ContextUsage) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+// `connected` only while the server's link is attached, its tools were loaded on that attachment and the host has not reported its upstream failed since; a disconnected server can keep its tools registered.
+type McpServerStatus string
+
+const (
+	McpServerStatusConnected    McpServerStatus = "connected"
+	McpServerStatusConnecting   McpServerStatus = "connecting"
+	McpServerStatusDisconnected McpServerStatus = "disconnected"
+)
+
+func (v *McpServerStatus) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "McpServerStatus")
+	if err != nil {
+		return err
+	}
+	switch value := McpServerStatus(s); value {
+	case McpServerStatusConnected, McpServerStatusConnecting, McpServerStatusDisconnected:
+		*v = value
+		return nil
+	}
+	return unknownValue("McpServerStatus", s)
+}
+
+type McpServer struct {
+	Name   string          `json:"name"`
+	Status McpServerStatus `json:"status"`
+}
+
+func (v *McpServer) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "McpServer", v.decodeFrom)
+}
+
+func (v *McpServer) decodeFrom(raw map[string]json.RawMessage) error {
+	var out McpServer
+	d := fieldDecoder{raw: raw, owner: "McpServer"}
+	d.required("name", &out.Name)
+	d.required("status", &out.Status)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// Read-only MCP connection status of the session: never a connect, probe or config load, and no endpoint, tool or error detail.
+type McpSnapshot struct {
+	// The session this snapshot describes; a host binds it to that session only.
+	SessionID string `json:"sessionId"`
+	// Counts changes of this process's snapshot, so a host can drop an older frame.
+	Revision int64 `json:"revision"`
+	// The newest config load registered its servers. While false, an empty `servers` is unknown, not empty.
+	Settled bool `json:"settled"`
+	// Servers by name, at most 64; names and enumerated states only.
+	Servers []McpServer `json:"servers"`
+	// Servers left out of `servers` because they exceed the bound.
+	Omitted *int64 `json:"omitted,omitempty"`
+}
+
+func (v *McpSnapshot) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "McpSnapshot", v.decodeFrom)
+}
+
+func (v *McpSnapshot) decodeFrom(raw map[string]json.RawMessage) error {
+	var out McpSnapshot
+	d := fieldDecoder{raw: raw, owner: "McpSnapshot"}
+	d.required("sessionId", &out.SessionID)
+	d.required("revision", &out.Revision)
+	d.required("settled", &out.Settled)
+	d.required("servers", &out.Servers)
+	d.optional("omitted", &out.Omitted)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 // Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it.
 type QueuedMessagesState struct {
 	Steering []string `json:"steering"`
@@ -2573,6 +2649,8 @@ type SessionState struct {
 	ContextUsage *ContextUsage    `json:"contextUsage,omitempty"`
 	// Current goal mode; null when the session has no goal.
 	Goal *GoalModeState `json:"goal"`
+	// MCP connection status; absent when the session has no MCP manager.
+	Mcp *McpSnapshot `json:"mcp,omitempty"`
 }
 
 func (v *SessionState) UnmarshalJSON(data []byte) error {
@@ -2613,6 +2691,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("dumpTools", &out.DumpTools, `[]`)
 	d.optional("contextUsage", &out.ContextUsage)
 	d.defaulted("goal", &out.Goal, `null`)
+	d.optional("mcp", &out.Mcp)
 	if d.err != nil {
 		return d.err
 	}
@@ -5691,6 +5770,32 @@ func (v ConfigUpdateEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"config_update"`, nil)
 }
 
+// The session's MCP connection status changed (a connect, a disconnect, a reconnect or the first config load).
+type McpUpdateEvent struct {
+	Mcp McpSnapshot `json:"mcp"`
+}
+
+func (v *McpUpdateEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "McpUpdateEvent", v.decodeFrom)
+}
+
+func (v *McpUpdateEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out McpUpdateEvent
+	d := fieldDecoder{raw: raw, owner: "McpUpdateEvent"}
+	d.constant("type", "mcp_update")
+	d.required("mcp", &out.Mcp)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v McpUpdateEvent) MarshalJSON() ([]byte, error) {
+	type plain McpUpdateEvent
+	return encodeObject(plain(v), `"type":"mcp_update"`, nil)
+}
+
 // An event could not fit within the transport limits and was dropped.
 type RpcFrameErrorEvent struct {
 	Error        string  `json:"error"`
@@ -7025,6 +7130,7 @@ func (BtwRecordEvent) isRpcNotification()               {}
 func (CommandOutputEvent) isRpcNotification()           {}
 func (SessionInfoUpdateEvent) isRpcNotification()       {}
 func (ConfigUpdateEvent) isRpcNotification()            {}
+func (McpUpdateEvent) isRpcNotification()               {}
 func (RpcFrameErrorEvent) isRpcNotification()           {}
 func (AgentStartEvent) isRpcNotification()              {}
 func (AgentEndEvent) isRpcNotification()                {}
@@ -7115,6 +7221,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[SessionInfoUpdateEvent](raw)
 	case "config_update":
 		value, err = decodeVariant[ConfigUpdateEvent](raw)
+	case "mcp_update":
+		value, err = decodeVariant[McpUpdateEvent](raw)
 	case "rpc_frame_error":
 		value, err = decodeVariant[RpcFrameErrorEvent](raw)
 	case "agent_start":
@@ -7230,6 +7338,7 @@ func (BtwRecordEvent) isRpcServerFrame()               {}
 func (CommandOutputEvent) isRpcServerFrame()           {}
 func (SessionInfoUpdateEvent) isRpcServerFrame()       {}
 func (ConfigUpdateEvent) isRpcServerFrame()            {}
+func (McpUpdateEvent) isRpcServerFrame()               {}
 func (RpcFrameErrorEvent) isRpcServerFrame()           {}
 func (AgentStartEvent) isRpcServerFrame()              {}
 func (AgentEndEvent) isRpcServerFrame()                {}
@@ -7330,6 +7439,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[SessionInfoUpdateEvent](raw)
 	case "config_update":
 		value, err = decodeVariant[ConfigUpdateEvent](raw)
+	case "mcp_update":
+		value, err = decodeVariant[McpUpdateEvent](raw)
 	case "rpc_frame_error":
 		value, err = decodeVariant[RpcFrameErrorEvent](raw)
 	case "agent_start":

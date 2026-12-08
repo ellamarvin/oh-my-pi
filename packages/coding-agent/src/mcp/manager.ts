@@ -66,6 +66,59 @@ import type {
 } from "./types";
 import { MCPNotificationMethods } from "./types";
 
+/** Connection status of every server one MCP manager connects to, as hosts show it. Names only: no endpoint, config, tool or error detail. */
+export type MCPStatusSnapshot = {
+	/** The newest config load registered its servers. Until then the list may still grow, so an empty list is unknown rather than empty. */
+	settled: boolean;
+	servers: Array<{ name: string; status: "connected" | "connecting" | "disconnected" }>;
+};
+
+/** A Set that reports every change of its contents, so status readers need not poll. */
+class WatchedSet<T> extends Set<T> {
+	constructor(private readonly changed: () => void) {
+		super();
+	}
+	override add(value: T): this {
+		if (!this.has(value)) {
+			super.add(value);
+			this.changed();
+		}
+		return this;
+	}
+	override delete(value: T): boolean {
+		const had = super.delete(value);
+		if (had) this.changed();
+		return had;
+	}
+	override clear(): void {
+		if (this.size === 0) return;
+		super.clear();
+		this.changed();
+	}
+}
+
+/** A Map that reports every change of its contents. */
+class WatchedMap<K, V> extends Map<K, V> {
+	constructor(private readonly changed: () => void) {
+		super();
+	}
+	override set(key: K, value: V): this {
+		super.set(key, value);
+		this.changed();
+		return this;
+	}
+	override delete(key: K): boolean {
+		const had = super.delete(key);
+		if (had) this.changed();
+		return had;
+	}
+	override clear(): void {
+		if (this.size === 0) return;
+		super.clear();
+		this.changed();
+	}
+}
+
 export type McpCatalogChangeEvent = { serverName: string; kind: "resources" | "prompts" };
 export type MCPConfigLoader = (cwd: string, options?: LoadMCPConfigsOptions) => Promise<LoadMCPConfigsResult>;
 
@@ -356,15 +409,15 @@ export class MCPManager implements MCPManagerApi {
 
 	/** Owner id of this manager's handshake-era units: one server process per manager, kept across re-attaches. */
 	readonly #owner = Bun.randomUUIDv7();
-	#connections = new Map<string, HostedMCPConnection>();
+	#connections = new WatchedMap<string, HostedMCPConnection>(() => this.#statusChanged());
 	/** Newest upstream status the host reported per server, from the first attach on. */
-	#runtimes = new Map<string, McpUpstreamStatus>();
+	#runtimes = new WatchedMap<string, McpUpstreamStatus>(() => this.#statusChanged());
 	/**
 	 * Servers whose discovery and tool list succeeded on their current
 	 * attachment. A server can be attached without being usable (its reload
 	 * failed) and can keep stale tools without being attached; neither is ready.
 	 */
-	#ready = new Set<string>();
+	#ready = new WatchedSet<string>(() => this.#statusChanged());
 	/**
 	 * Per server, the scope of its newest connect: aborting it ends that
 	 * connect and whatever reload runs for the server, and callbacks of a link
@@ -372,16 +425,16 @@ export class MCPManager implements MCPManagerApi {
 	 */
 	#serverScopes = new Map<string, ServerScope>();
 	/** Reloads started because a link re-attached on its own, by server. */
-	#pendingReloads = new Map<string, Promise<void>>();
+	#pendingReloads = new WatchedMap<string, Promise<void>>(() => this.#statusChanged());
 	#tools: CustomTool<TSchema, MCPToolDetails>[] = [];
-	#pendingConnections = new Map<string, Promise<HostedMCPConnection>>();
-	#pendingToolLoads = new Map<string, Promise<ToolLoadResult>>();
+	#pendingConnections = new WatchedMap<string, Promise<HostedMCPConnection>>(() => this.#statusChanged());
+	#pendingToolLoads = new WatchedMap<string, Promise<ToolLoadResult>>(() => this.#statusChanged());
 	#startupUpdates = new Map<string, Promise<void>>();
 	#startupServers = new Set<string>();
 	#startupFailures = new Map<string, string>();
 	/** Newest connect/reconnect failure per server, cleared when it connects; explains "not connected". */
 	#lastConnectErrors = new Map<string, string>();
-	#sources = new Map<string, SourceMeta>();
+	#sources = new WatchedMap<string, SourceMeta>(() => this.#statusChanged());
 	/** Servers the newest config load left unconnected because a built-in transform dropped them. */
 	#builtinDrops = new Map<string, MCPDroppedServer>();
 	#authStorage: AuthStorage | null = null;
@@ -390,6 +443,10 @@ export class MCPManager implements MCPManagerApi {
 	#connectionStatusListeners = new Set<(event: McpConnectionStatusEvent) => void>();
 	#catalogChangeListeners = new Set<(event: McpCatalogChangeEvent) => void>();
 	#toolsChangedListeners = new Set<() => void>();
+	#statusListeners = new Set<() => void>();
+	#statusDirty = false;
+	/** The newest config load registered its servers; cleared by {@link disconnectAll} until the next one does. */
+	#serversKnown = false;
 	/**
 	 * Notifications received before any listener attached, to be drained on
 	 * the first {@link addNotificationListener} call. Bounded by
@@ -408,7 +465,7 @@ export class MCPManager implements MCPManagerApi {
 	#notificationsEpoch = 0;
 	#subscribedResources = new Map<string, Set<string>>();
 	#pendingResourceRefresh = new Map<string, { connection: MCPServerConnection; promise: Promise<void> }>();
-	#pendingReconnections = new Map<string, Promise<MCPServerConnection | null>>();
+	#pendingReconnections = new WatchedMap<string, Promise<MCPServerConnection | null>>(() => this.#statusChanged());
 	/** Preserved configs for reconnection after connection loss. */
 	#serverConfigs = new Map<string, MCPServerConfig>();
 	#discoverOptions: MCPDiscoverOptions | undefined;
@@ -452,6 +509,52 @@ export class MCPManager implements MCPManagerApi {
 	setCwd(cwd: string): void {
 		this.cwd = cwd;
 		for (const connection of this.#connections.values()) connection.transport.setRoots();
+	}
+
+	/**
+	 * Register a listener fired once after anything `getConnectionStatus` or the server list
+	 * reads changed: a connect, a link lost or re-attached, a reconnect, a disconnect or the
+	 * first config load. Coalesced to one call per microtask, so the listener reads settled
+	 * state. Returns an unsubscribe function; listener failures are isolated.
+	 */
+	addStatusChangeListener(listener: () => void): () => void {
+		this.#statusListeners.add(listener);
+		return () => {
+			this.#statusListeners.delete(listener);
+		};
+	}
+
+	#statusChanged(): void {
+		if (this.#statusDirty || this.#statusListeners.size === 0) return;
+		this.#statusDirty = true;
+		queueMicrotask(() => {
+			this.#statusDirty = false;
+			for (const listener of this.#statusListeners) {
+				try {
+					listener();
+				} catch (error) {
+					logger.debug("MCP status listener threw", { error });
+				}
+			}
+		});
+	}
+
+	/**
+	 * Every server this manager connects to and where it stands, read from the state
+	 * {@link getConnectionStatus} derives and the host's own upstream reports: never a
+	 * connect, probe or config load. The host keeps a link attached when its upstream
+	 * process dies, so a server whose upstream the host reports `failed` is not connected
+	 * even while its link is (its tools stay registered either way).
+	 */
+	getStatusSnapshot(): MCPStatusSnapshot {
+		const servers = this.getAllServerNames()
+			.sort()
+			.map(name => {
+				const status = this.getConnectionStatus(name);
+				const failed = status === "connected" && this.#runtimes.get(name)?.state === "failed";
+				return { name, status: failed ? ("disconnected" as const) : status };
+			});
+		return { settled: this.#serversKnown, servers };
 	}
 
 	/**
@@ -776,7 +879,11 @@ export class MCPManager implements MCPManagerApi {
 			throw error;
 		}
 		const { configs, exaApiKeys, sources } = loadedConfigs;
-		const result = await this.connectServers(configs, sources, options?.onStatus, options?.startupTimeoutMs);
+		const connecting = this.connectServers(configs, sources, options?.onStatus, options?.startupTimeoutMs);
+		// connectServers registers every server before its first await: the list is complete from here on.
+		this.#serversKnown = true;
+		this.#statusChanged();
+		const result = await connecting;
 		result.exaApiKeys = exaApiKeys;
 		return result;
 	}
@@ -1609,6 +1716,7 @@ export class MCPManager implements MCPManagerApi {
 		this.#ready.clear();
 		this.#serverScopes.clear();
 		this.#pendingReloads.clear();
+		this.#serversKnown = false;
 	}
 
 	/**
@@ -1851,6 +1959,7 @@ export class MCPManager implements MCPManagerApi {
 			this.#emitConnectionStatus({ type: "reconnecting", serverName: name });
 			void this.reconnectServer(name);
 		};
+		connection.transport.onStateChange = () => this.#statusChanged();
 	}
 
 	/** Establish a new connection to a server, wire handlers, load tools. */

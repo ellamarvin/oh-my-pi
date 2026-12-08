@@ -62,6 +62,7 @@ import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { disposeLocalMcpHost } from "../../mcp/host/local";
 import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
+import { createRpcMcpStatus } from "./rpc-mcp";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
 import { findMostRecentNonEmptySession, findRecentSessionContinuation } from "../../session/session-listing";
@@ -2083,6 +2084,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		void emitAvailableCommandsUpdate();
 	});
 	await emitAvailableCommandsUpdate();
+	// MCP status: `get_state.mcp` and an `mcp_update` frame on every change, read from the manager's own state.
+	const mcpStatus = createRpcMcpStatus(
+		options.mcpManager,
+		() => session.sessionId,
+		frame => output(frame),
+	);
 
 	const inputGate = new RpcUserInputGate();
 	type OrderedUserInput = Extract<RpcCommand, { type: "prompt" | "steer" | "follow_up" | "abort_and_prompt" }>;
@@ -2383,6 +2390,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					// The detached run publishes no agent_end to settle on.
 					void settleWatcher.check();
 					await emitAvailableCommandsUpdate();
+					mcpStatus.publish();
 				}
 				return success(id, result.type, result.data);
 			}
@@ -2472,6 +2480,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					if (session.sessionFile !== fileBeforeOpen) promptResults.abortOpen();
 					void settleWatcher.check();
 					await emitAvailableCommandsUpdate();
+					mcpStatus.publish();
 				}
 				return success(id, "open_session", result);
 			}
@@ -2525,6 +2534,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					})),
 					contextUsage: session.getContextUsage(),
 					goal: session.getGoalModeState() ?? null,
+					mcp: mcpStatus.snapshot(),
 				};
 				return success(id, "get_state", state);
 			}

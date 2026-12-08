@@ -424,6 +424,28 @@ export interface ContextUsage {
 	percent: number;
 }
 
+/** `connected` only while the server's link is attached, its tools were loaded on that attachment and the host has not reported its upstream failed since; a disconnected server can keep its tools registered. */
+export type McpServerStatus = "connected" | "connecting" | "disconnected";
+
+export interface McpServer {
+	name: string;
+	status: McpServerStatus;
+}
+
+/** Read-only MCP connection status of the session: never a connect, probe or config load, and no endpoint, tool or error detail. */
+export interface McpSnapshot {
+	/** The session this snapshot describes; a host binds it to that session only. */
+	sessionId: string;
+	/** Counts changes of this process's snapshot, so a host can drop an older frame. */
+	revision: number;
+	/** The newest config load registered its servers. While false, an empty `servers` is unknown, not empty. */
+	settled: boolean;
+	/** Servers by name, at most 64; names and enumerated states only. */
+	servers: McpServer[];
+	/** Servers left out of `servers` because they exceed the bound. */
+	omitted?: number;
+}
+
 /** Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it. */
 export interface QueuedMessagesState {
 	steering: string[];
@@ -530,6 +552,8 @@ export interface SessionState {
 	contextUsage?: ContextUsage;
 	/** Current goal mode; null when the session has no goal. */
 	goal?: GoalModeState | null;
+	/** MCP connection status; absent when the session has no MCP manager. */
+	mcp?: McpSnapshot;
 }
 
 export interface BashResult {
@@ -1309,6 +1333,12 @@ export interface ConfigUpdateEvent {
 	thinkingLevel?: ThinkingLevel;
 }
 
+/** The session's MCP connection status changed (a connect, a disconnect, a reconnect or the first config load). */
+export interface McpUpdateEvent {
+	type: "mcp_update";
+	mcp: McpSnapshot;
+}
+
 /** An event could not fit within the transport limits and was dropped. */
 export interface RpcFrameErrorEvent {
 	type: "rpc_frame_error";
@@ -1620,7 +1650,7 @@ export interface HostUriSchemeDefinition {
 }
 
 /** Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`. */
-export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent;
+export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | McpUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent;
 
 /** Any frame the server writes to stdout (after reassembling `rpc_chunk` sequences), discriminated by `type`. */
 export type RpcServerFrame = RpcResponse | RpcHostRequest | RpcNotification;

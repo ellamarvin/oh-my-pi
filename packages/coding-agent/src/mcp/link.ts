@@ -146,6 +146,8 @@ export class HostLink implements MCPTransport {
 
 	/** The link lost its attachment and could not take a new one. */
 	onClose?: () => void;
+	/** The link's attached or re-attaching state may have changed; status readers re-read it. */
+	onStateChange?: () => void;
 	onError?: (error: Error) => void;
 	/** Every host notification except status, progress and the end of one of this link's requests. */
 	onNotification?: (method: string, params: unknown) => void;
@@ -287,6 +289,7 @@ export class HostLink implements MCPTransport {
 		attached?.host.tunnel.close();
 		attached?.host.release();
 		this.#failPending(this.#closedError("Transport closed"));
+		this.onStateChange?.();
 	}
 
 	get #kind(): MCPTransportKind {
@@ -349,6 +352,7 @@ export class HostLink implements MCPTransport {
 		this.#failPending(this.#closedError("MCP server connection was replaced"));
 		previous?.host.tunnel.close();
 		previous?.host.release();
+		this.onStateChange?.();
 		await this.#retake(generation, undefined, signal, replaced, recovery, era);
 	}
 
@@ -449,6 +453,7 @@ export class HostLink implements MCPTransport {
 			} catch (error) {
 				if (this.#generation === generation) {
 					this.#retaking = undefined;
+					this.onStateChange?.();
 					logger.debug("MCP host link could not re-attach", { path: `mcp:${this.#name}`, error });
 					this.onError?.(error instanceof Error ? error : new Error(String(error)));
 					this.onClose?.();
@@ -459,6 +464,7 @@ export class HostLink implements MCPTransport {
 				previous?.host.release();
 			}
 			this.#retaking = undefined;
+			this.onStateChange?.();
 			// Compared after the attach: its era probe may have refreshed the credentials too.
 			const identityChanged = mcpIdentity(this.#spec) !== mcpIdentity(replaced);
 			let reloaded: Promise<void> = Promise.resolve();
@@ -484,6 +490,7 @@ export class HostLink implements MCPTransport {
 		this.#attached = undefined;
 		this.#failPending(this.#closedError(reason ? `MCP host connection lost: ${reason}` : "MCP host connection lost"));
 		void this.#retake(generation, attached, undefined, this.#spec, false).catch(() => {});
+		this.onStateChange?.();
 	}
 
 	#hostReplaced(): void {

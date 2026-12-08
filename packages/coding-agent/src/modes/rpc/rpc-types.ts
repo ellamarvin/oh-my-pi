@@ -235,6 +235,28 @@ export interface RpcSessionState {
 	contextUsage?: ContextUsage;
 	/** Current goal-mode state; `null` when the session has no goal. */
 	goal: GoalModeState | null;
+	/** MCP connection status of this session; absent when it has no MCP manager. */
+	mcp?: RpcMcpSnapshot;
+}
+
+export type RpcMcpServerStatus = "connected" | "connecting" | "disconnected";
+
+/** Read-only MCP status of one session: names and enumerated states, never an endpoint, tool or error detail. */
+export interface RpcMcpSnapshot {
+	/** The session this snapshot describes. */
+	sessionId: string;
+	/** Counts changes of this process's snapshot, so a host can drop an older frame. */
+	revision: number;
+	/** The newest config load registered its servers. While false, an empty `servers` is unknown, not empty. */
+	settled: boolean;
+	servers: Array<{ name: string; status: RpcMcpServerStatus }>;
+	/** Servers left out of `servers` because they exceed the bound. */
+	omitted?: number;
+}
+
+export interface RpcMcpUpdateFrame {
+	type: "mcp_update";
+	mcp: RpcMcpSnapshot;
 }
 
 export interface RpcAvailableSlashCommand {
