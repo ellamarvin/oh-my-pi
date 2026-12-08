@@ -398,20 +398,83 @@ function assertComplete(connection: MCPServerConnection, method: string, result:
 }
 
 /**
+ * The link left the attachment a request or catalog load ran on (retargeted, re-taken or lost meanwhile): its answer,
+ * or the link's rejection of it, describes an attachment nobody uses any more. Never a failure of the server: the load
+ * on the replacement attachment reports instead.
+ */
+export class MCPAttachmentSuperseded extends Error {
+	constructor(serverName: string) {
+		super(`MCP server "${serverName}" moved to another attachment`);
+		this.name = "MCPAttachmentSuperseded";
+	}
+}
+
+/** The attachment a connection's link holds (`HostLink.attachment`); undefined for other transports and while detached. */
+export const attachmentOf = (connection: MCPServerConnection): number | undefined =>
+	connection.transport instanceof HostLink ? connection.transport.attachment : undefined;
+
+/**
+ * Await `work`, begun on `attachment`, as owned by it: once the link holds another attachment, its answer and its
+ * rejection alike become {@link MCPAttachmentSuperseded}. A failure or abort while the attachment is still held stays as is.
+ */
+async function onAttachment<T>(connection: MCPServerConnection, attachment: number | undefined, work: Promise<T>): Promise<T> {
+	let value: T;
+	try {
+		value = await work;
+	} catch (error) {
+		if (attachmentOf(connection) !== attachment) throw new MCPAttachmentSuperseded(connection.name);
+		throw error;
+	}
+	if (attachmentOf(connection) !== attachment) throw new MCPAttachmentSuperseded(connection.name);
+	return value;
+}
+
+type CatalogField = "tools" | "resources" | "resourceTemplates" | "prompts";
+/** Per connection, the attachment each cached catalog was listed on: a cache serves that attachment only. */
+const catalogsListedOn = new WeakMap<MCPServerConnection, Map<CatalogField, number | undefined>>();
+
+function cachedCatalog<K extends CatalogField>(
+	connection: MCPServerConnection,
+	field: K,
+	attachment: number | undefined,
+): MCPServerConnection[K] | undefined {
+	const listedOn = catalogsListedOn.get(connection);
+	return listedOn?.has(field) && listedOn.get(field) === attachment ? connection[field] : undefined;
+}
+
+/** Cache `value` as `field`, listed on `attachment`. @throws MCPAttachmentSuperseded when the link holds another one. */
+function commitCatalog<K extends CatalogField>(
+	connection: MCPServerConnection,
+	field: K,
+	value: NonNullable<MCPServerConnection[K]>,
+	attachment: number | undefined,
+): NonNullable<MCPServerConnection[K]> {
+	if (attachmentOf(connection) !== attachment) throw new MCPAttachmentSuperseded(connection.name);
+	connection[field] = value;
+	let listedOn = catalogsListedOn.get(connection);
+	if (!listedOn) catalogsListedOn.set(connection, (listedOn = new Map()));
+	listedOn.set(field, attachment);
+	return value;
+}
+
+/**
  * Ask the server what it is and record the answer on `connection`, dropping
  * the catalogs memoized from before: capabilities, instructions and server
- * identity. Served from the host's store when it has the answer.
+ * identity. Served from the host's store when it has the answer. An answer
+ * from an attachment the link has since left writes nothing.
  *
  * @throws MCPTransportError when the server cannot be reached or answers with something other than a discover result.
+ * @throws MCPAttachmentSuperseded when the link left the attachment the request ran on.
  */
 export async function discoverServer(
 	connection: MCPServerConnection,
 	options?: { signal?: AbortSignal },
 ): Promise<void> {
-	const result = await connection.transport.request<MCPDiscoverResult>(
-		"server/discover",
-		catalogParams(connection),
-		options,
+	const attachment = attachmentOf(connection);
+	const result = await onAttachment(
+		connection,
+		attachment,
+		connection.transport.request<MCPDiscoverResult>("server/discover", catalogParams(connection), options),
 	);
 	assertComplete(connection, "server/discover", result);
 	if (!isRecord(result.capabilities)) {
@@ -435,6 +498,7 @@ export async function discoverServer(
 	connection.resources = undefined;
 	connection.resourceTemplates = undefined;
 	connection.prompts = undefined;
+	catalogsListedOn.delete(connection);
 }
 
 /**
@@ -520,9 +584,15 @@ export async function disconnectServer(connection: MCPServerConnection): Promise
 	await connection.transport.close();
 }
 
-/** Fetch every page of a list: from the host's store when it has them, from the server on a live connection. */
+/**
+ * Fetch every page of a list: from the host's store when it has them, from the server on a live connection. All pages
+ * come from `attachment`: a cursor from one attachment is never sent on another.
+ *
+ * @throws MCPAttachmentSuperseded when the link left `attachment` before the last page arrived.
+ */
 async function listAll<R extends { nextCursor?: string }, T>(
 	connection: MCPServerConnection,
+	attachment: number | undefined,
 	method: string,
 	items: (page: R) => T[],
 	options: { signal?: AbortSignal } | undefined,
@@ -530,7 +600,11 @@ async function listAll<R extends { nextCursor?: string }, T>(
 	const all: T[] = [];
 	let cursor: string | undefined;
 	do {
-		const page = await connection.transport.request<R>(method, catalogParams(connection, cursor), options);
+		const page = await onAttachment(
+			connection,
+			attachment,
+			connection.transport.request<R>(method, catalogParams(connection, cursor), options),
+		);
 		assertComplete(connection, method, page);
 		all.push(...items(page));
 		cursor = typeof page.nextCursor === "string" ? page.nextCursor : undefined;
@@ -582,14 +656,10 @@ async function requestWithInput<T>(
 	);
 }
 
-/** The attachment each connection's cached tool list was listed on (`HostLink.attachment`; undefined for other transports). */
-const toolsListedOn = new WeakMap<MCPServerConnection, number | undefined>();
-const attachmentOf = (connection: MCPServerConnection): number | undefined =>
-	connection.transport instanceof HostLink ? connection.transport.attachment : undefined;
-
 /**
- * List tools from a connected server. The cached list serves only the attachment it was listed on, and a listing
- * that finishes after the link left that attachment is returned to its caller but never cached for the new one.
+ * List tools from a connected server. The cached list serves only the attachment it was listed on.
+ *
+ * @throws MCPAttachmentSuperseded when the link left the attachment the listing ran on: nothing is cached.
  */
 export async function listTools(
 	connection: MCPServerConnection,
@@ -597,13 +667,16 @@ export async function listTools(
 ): Promise<MCPToolDefinition[]> {
 	if (!connection.capabilities.tools) return [];
 	const attachment = attachmentOf(connection);
-	if (connection.tools && toolsListedOn.get(connection) === attachment) return connection.tools;
-	const tools = await listAll<MCPToolsListResult, MCPToolDefinition>(connection, "tools/list", page => page.tools, options);
-	if (attachmentOf(connection) === attachment) {
-		connection.tools = tools;
-		toolsListedOn.set(connection, attachment);
-	}
-	return tools;
+	const cached = cachedCatalog(connection, "tools", attachment);
+	if (cached) return cached;
+	const tools = await listAll<MCPToolsListResult, MCPToolDefinition>(
+		connection,
+		attachment,
+		"tools/list",
+		page => page.tools,
+		options,
+	);
+	return commitCatalog(connection, "tools", tools, attachment);
 }
 
 /**
@@ -627,19 +700,25 @@ export function serverSupportsTools(capabilities: MCPServerCapabilities): boolea
 
 /**
  * List resources from a connected server.
+ *
+ * @throws MCPAttachmentSuperseded when the link left the attachment the listing ran on: nothing is cached.
  */
 export async function listResources(
 	connection: MCPServerConnection,
 	options?: { signal?: AbortSignal },
 ): Promise<MCPResource[]> {
 	if (!connection.capabilities.resources) return [];
-	connection.resources ??= await listAll<MCPResourcesListResult, MCPResource>(
+	const attachment = attachmentOf(connection);
+	const cached = cachedCatalog(connection, "resources", attachment);
+	if (cached) return cached;
+	const resources = await listAll<MCPResourcesListResult, MCPResource>(
 		connection,
+		attachment,
 		"resources/list",
 		page => page.resources,
 		options,
 	);
-	return connection.resources;
+	return commitCatalog(connection, "resources", resources, attachment);
 }
 
 /**
@@ -649,25 +728,31 @@ export async function listResources(
  * optional `resources/templates/list` method; it then answers JSON-RPC -32601.
  * That is "no templates", not a failure: a caller loading resources and
  * templates together would otherwise discard the concrete resources too.
+ *
+ * @throws MCPAttachmentSuperseded when the link left the attachment the listing ran on: nothing is cached.
  */
 export async function listResourceTemplates(
 	connection: MCPServerConnection,
 	options?: { signal?: AbortSignal },
 ): Promise<MCPResourceTemplate[]> {
 	if (!connection.capabilities.resources) return [];
-	if (connection.resourceTemplates) return connection.resourceTemplates;
+	const attachment = attachmentOf(connection);
+	const cached = cachedCatalog(connection, "resourceTemplates", attachment);
+	if (cached) return cached;
+	let templates: MCPResourceTemplate[];
 	try {
-		connection.resourceTemplates = await listAll<MCPResourceTemplatesListResult, MCPResourceTemplate>(
+		templates = await listAll<MCPResourceTemplatesListResult, MCPResourceTemplate>(
 			connection,
+			attachment,
 			"resources/templates/list",
 			page => page.resourceTemplates,
 			options,
 		);
 	} catch (error) {
 		if (!(error instanceof MCPTransportError) || error.code !== MCPErrorCode.MethodNotFound) throw error;
-		connection.resourceTemplates = [];
+		templates = [];
 	}
-	return connection.resourceTemplates;
+	return commitCatalog(connection, "resourceTemplates", templates, attachment);
 }
 
 /**
@@ -727,19 +812,25 @@ export function serverSupportsResources(capabilities: MCPServerCapabilities): bo
 
 /**
  * List prompts from a connected server.
+ *
+ * @throws MCPAttachmentSuperseded when the link left the attachment the listing ran on: nothing is cached.
  */
 export async function listPrompts(
 	connection: MCPServerConnection,
 	options?: { signal?: AbortSignal },
 ): Promise<MCPPrompt[]> {
 	if (!connection.capabilities.prompts) return [];
-	connection.prompts ??= await listAll<MCPPromptsListResult, MCPPrompt>(
+	const attachment = attachmentOf(connection);
+	const cached = cachedCatalog(connection, "prompts", attachment);
+	if (cached) return cached;
+	const prompts = await listAll<MCPPromptsListResult, MCPPrompt>(
 		connection,
+		attachment,
 		"prompts/list",
 		page => page.prompts,
 		options,
 	);
-	return connection.prompts;
+	return commitCatalog(connection, "prompts", prompts, attachment);
 }
 
 /**

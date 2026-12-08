@@ -152,6 +152,91 @@ describe("MCP status snapshot", () => {
 		}
 	}, 30_000);
 
+	it("a reconnect whose discovery the link rejects as replaced loads the new attachment and reports no failure", async () => {
+		const manager = new MCPManager(workDir);
+		const ready = () => ["connected", "idle"].includes(statusOf(manager.getStatusSnapshot(), "alpha") ?? "");
+		const failures: string[] = [];
+		manager.addConnectionStatusListener(event => {
+			if (event.type === "failed") failures.push(event.serverName);
+		});
+		try {
+			await manager.connectServers({ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } }, {}, undefined, 0);
+			await until(manager, ready);
+			const link = manager.getConnection("alpha")!.transport as HostLink;
+			const request = link.request.bind(link);
+			let rejection: unknown;
+			let moved: Promise<void> | undefined;
+			link.request = ((method: string, params?: unknown, options?: unknown) => {
+				const sent = request(method, params as never, options as never);
+				if (method === "server/discover" && !moved) {
+					// Retarget while A's discovery is in flight: the link rejects it as replaced.
+					sent.catch(error => {
+						rejection = error;
+					});
+					moved = link.retarget(link.spec);
+				}
+				return sent;
+			}) as typeof link.request;
+			const reconnected = await manager.reconnectServer("alpha");
+			await moved;
+			expect(String((rejection as Error | undefined)?.message)).toContain("replaced");
+			expect(reconnected).not.toBeNull();
+			expect(ready()).toBe(true);
+			expect(manager.getTools().some(tool => tool.mcpServerName === "alpha")).toBe(true);
+			expect(failures).toEqual([]);
+		} finally {
+			await manager.disconnectAll();
+		}
+	}, 30_000);
+
+	it("a discovery answered on a replaced attachment writes no identity, capabilities or cache over the new one", async () => {
+		const manager = new MCPManager(workDir);
+		const ready = () => ["connected", "idle"].includes(statusOf(manager.getStatusSnapshot(), "alpha") ?? "");
+		let release = () => {};
+		try {
+			await manager.connectServers({ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } }, {}, undefined, 0);
+			await until(manager, ready);
+			const connection = manager.getConnection("alpha")!;
+			const link = connection.transport as HostLink;
+			const request = link.request.bind(link);
+			const heldDiscovery = Promise.withResolvers<void>();
+			const gate = Promise.withResolvers<void>();
+			release = gate.resolve;
+			let held = false;
+			link.request = (async (method: string, params?: unknown, options?: unknown) => {
+				const result = await request(method, params as never, options as never);
+				if (method === "server/discover" && !held) {
+					// A's answer arrived: mark it, and hold it until B is loaded.
+					held = true;
+					(result as { _meta?: Record<string, unknown> })._meta = {
+						...(result as { _meta?: Record<string, unknown> })._meta,
+						"io.modelcontextprotocol/serverInfo": { name: "stale-from-A", version: "0" },
+					};
+					(result as { capabilities: Record<string, unknown> }).capabilities = {};
+					heldDiscovery.resolve();
+					await gate.promise;
+				}
+				return result;
+			}) as typeof link.request;
+			void link.retarget(link.spec); // attachment A: its re-attach reload's discovery answer is held
+			await heldDiscovery.promise;
+			await link.retarget(link.spec); // attachment B: its own re-attach reload loads it
+			await until(manager, ready);
+			expect(connection.tools?.length).toBeGreaterThan(0);
+			release(); // A's discovery completes after B is loaded
+			await Bun.sleep(0);
+			// Neither A's identity nor its capabilities landed, and B's cached tools were not cleared.
+			expect(connection.serverInfo?.name).not.toBe("stale-from-A");
+			expect(connection.capabilities.tools).toBeDefined();
+			expect(connection.tools?.length).toBeGreaterThan(0);
+			await until(manager, ready);
+			expect(manager.getTools().some(tool => tool.mcpServerName === "alpha")).toBe(true);
+		} finally {
+			release();
+			await manager.disconnectAll();
+		}
+	}, 30_000);
+
 	it("RPC sends plain server names only: a URL, path or command never crosses, not even in part", () => {
 		const frames: unknown[] = [];
 		const status = createRpcMcpStatus(

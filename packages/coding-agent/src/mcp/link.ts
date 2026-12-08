@@ -8,7 +8,7 @@
  * its owner, so nothing above it deals with processes, sockets or handshakes.
  */
 import { type } from "@oh-my-pi/omptype";
-import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import { createMCPJsonRpcError, MCPTransportError, type MCPTransportKind } from "./errors";
 import { mcpHostAccess } from "./host/access";
 import {
@@ -191,6 +191,15 @@ export class HostLink implements MCPTransport {
 	/** Whether the link lost its attachment and is taking a new one right now. */
 	get reattaching(): boolean {
 		return this.#retaking !== undefined;
+	}
+
+	/**
+	 * Settles once the link is taking no new attachment (the newest retake decided, attached or not).
+	 *
+	 * @throws AbortError when `signal` aborts first.
+	 */
+	async settled(signal?: AbortSignal): Promise<void> {
+		while (this.#retaking) await untilAborted(signal, this.#retaking);
 	}
 
 	/** The server this link currently reaches. */

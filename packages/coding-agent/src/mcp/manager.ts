@@ -22,6 +22,7 @@ import {
 	listResourceTemplates,
 	listTools,
 	MCP_DEFAULT_IDLE_MS,
+	MCPAttachmentSuperseded,
 	MCPConnectionTimeoutError,
 	projectRoots,
 	readResource,
@@ -125,12 +126,13 @@ export type MCPConfigLoader = (cwd: string, options?: LoadMCPConfigsOptions) => 
 /** Loads of one server that may each find the link on a newer attachment before one commits (`#loadOnAttachment`). */
 const MAX_ATTACHMENT_LOADS = 3;
 
+/** A startup tool listing; null when the link left its attachment meanwhile (the re-attach reload loads the new one). */
 type ToolLoadResult = {
 	connection: HostedMCPConnection;
 	serverTools: MCPToolDefinition[];
 	/** The link's attachment the tools were listed on (`HostLink.attachment`). */
 	attachment: number | undefined;
-};
+} | null;
 
 /**
  * The `!command` values {@link MCPManager} executes when it resolves `config`:
@@ -1129,6 +1131,8 @@ export class MCPManager implements MCPManagerApi {
 					const serverTools = await listTools(connection);
 					return { connection, serverTools, attachment };
 				} catch (error) {
+					// The link took another attachment meanwhile: its re-attach reload publishes or reports, not this load.
+					if (error instanceof MCPAttachmentSuperseded && this.#connections.get(name) === connection) return null;
 					// Detach and delete synchronously, then close in the background:
 					// awaiting the close here would keep
 					// toolsPromise pending past the startup race, so connectServers
@@ -1145,10 +1149,12 @@ export class MCPManager implements MCPManagerApi {
 			connectionTasks.push({ name, config, tracked, toolsPromise, connectSignal });
 
 			const startupUpdate = toolsPromise
-				.then(async ({ connection, serverTools, attachment }) => {
+				.then(async loaded => {
 					if (this.#pendingToolLoads.get(name) !== toolsPromise) return;
 					this.#pendingToolLoads.delete(name);
 					// Listed on an attachment the link has since left: the reload on the new one publishes instead.
+					if (!loaded) return;
+					const { connection, serverTools, attachment } = loaded;
 					if (!this.#publishServerTools(name, connection, serverTools, attachment)) return;
 					await this.#notifyOwnerToolsChanged();
 
@@ -1806,8 +1812,11 @@ export class MCPManager implements MCPManagerApi {
 		try {
 			let live: MCPServerConnection;
 			if (connection) {
-				// Not loaded on the link's attachment (replaced meanwhile): the replacement reports, not this reconnect.
-				if (!(await this.#relinkServer(name, connection, config, options))) return null;
+				const loaded = await this.#relinkServer(name, connection, config, options);
+				// Success names the attachment the reconnect loaded, and only while the link still holds it: when it was
+				// replaced meanwhile, the replacement's own reload reports, not this reconnect.
+				if (loaded === null || connection.transport.attachment !== loaded || this.#connections.get(name) !== connection)
+					return null;
 				live = connection;
 			} else {
 				live = await this.#connectAndWireServer(name, config, source, reconnectEpoch);
@@ -1839,7 +1848,7 @@ export class MCPManager implements MCPManagerApi {
 		connection: HostedMCPConnection,
 		config: MCPServerConfig,
 		options: MCPReconnectOptions & { manual?: boolean },
-	): Promise<boolean> {
+	): Promise<number | null> {
 		this.#ready.delete(name);
 		const signal = this.#serverScopes.get(name)?.signal ?? this.#connectAbort.signal;
 		const link = connection.transport;
@@ -1862,40 +1871,51 @@ export class MCPManager implements MCPManagerApi {
 	/**
 	 * Discover the server again and replace everything memoized from it: tools
 	 * now, resources and prompts in the background. The server is not ready
-	 * while this runs, and stays so when it fails. False when the connection was
-	 * replaced meanwhile (nothing was published).
+	 * while this runs, and stays so when it fails. Returns the attachment it
+	 * loaded, or null when the connection was replaced meanwhile (nothing was published).
 	 */
-	async #reloadServer(name: string, connection: HostedMCPConnection, signal?: AbortSignal): Promise<boolean> {
+	async #reloadServer(name: string, connection: HostedMCPConnection, signal?: AbortSignal): Promise<number | null> {
 		this.#ready.delete(name);
-		if (!(await this.#loadOnAttachment(name, connection, signal, true))) return false;
+		const loaded = await this.#loadOnAttachment(name, connection, signal, true);
+		if (loaded === null) return null;
 		this.#notifyOwnerToolsChanged().catch(error => logger.debug("MCP tools-changed handler failed", { error }));
 		// A listing begun before the reload describes what the server offered then.
 		this.#pendingResourceRefresh.delete(name);
 		void this.#loadServerResourcesAndPrompts(name, connection);
-		return true;
+		return loaded;
 	}
 
 	/**
-	 * List the tools on the attachment the link holds and commit them with readiness, as one step owned by that
-	 * attachment. A listing that finishes after the link took another attachment (an auth refresh retargets it)
-	 * commits nothing; the new attachment is then discovered and listed in turn, at most MAX_ATTACHMENT_LOADS times.
-	 * False when the connection itself was replaced meanwhile.
+	 * Discover and list the tools on the attachment the link holds and commit them with readiness, as one step owned by
+	 * that attachment. When the link takes another attachment meanwhile (an auth refresh or retarget), the work on the old
+	 * one, its answers and the link's rejection of its requests alike, commits and reports nothing; the new attachment is
+	 * then loaded in turn, at most MAX_ATTACHMENT_LOADS times. Returns the attachment committed, or null when the
+	 * connection itself was replaced meanwhile.
 	 *
-	 * @throws when the link is not attached, or kept changing its attachment; the server is then not ready.
+	 * @throws when the link is not attached, a request on the attachment still held fails or is aborted, or the link
+	 * kept changing its attachment; the server is then not ready.
 	 */
 	async #loadOnAttachment(
 		name: string,
 		connection: HostedMCPConnection,
 		signal: AbortSignal | undefined,
 		discover: boolean,
-	): Promise<boolean> {
+	): Promise<number | null> {
 		for (let attempt = 0; attempt < MAX_ATTACHMENT_LOADS; attempt++) {
+			signal?.throwIfAborted();
+			// A retake in flight decides the attachment this load runs on.
+			await connection.transport.settled(signal);
 			const attachment = connection.transport.attachment;
 			if (attachment === undefined) throw new Error(`MCP server "${name}" is not attached`);
-			if (discover || attempt > 0) await discoverServer(connection, { signal });
-			const serverTools = await listTools(connection, { signal });
-			if (this.#connections.get(name) !== connection) return false;
-			if (this.#publishServerTools(name, connection, serverTools, attachment)) return true;
+			try {
+				if (discover || attempt > 0) await discoverServer(connection, { signal });
+				const serverTools = await listTools(connection, { signal });
+				if (this.#connections.get(name) !== connection) return null;
+				if (this.#publishServerTools(name, connection, serverTools, attachment)) return attachment;
+			} catch (error) {
+				if (!(error instanceof MCPAttachmentSuperseded)) throw error;
+				if (this.#connections.get(name) !== connection) return null;
+			}
 		}
 		throw new Error(`MCP server "${name}" changed its attachment while it was being loaded`);
 	}
@@ -2046,7 +2066,7 @@ export class MCPManager implements MCPManagerApi {
 		this.#connections.set(name, connection);
 		this.#wireLink(name, connection);
 		try {
-			if (!(await this.#loadOnAttachment(name, connection, scope.signal, false))) {
+			if ((await this.#loadOnAttachment(name, connection, scope.signal, false)) === null) {
 				throw new Error(`Server "${name}" was replaced during reconnection`);
 			}
 			this.#notifyOwnerToolsChanged().catch(error => logger.debug("MCP tools-changed handler failed", { error }));
@@ -2137,15 +2157,16 @@ export class MCPManager implements MCPManagerApi {
 		const callProvoked = this.#callProvokedToolRefreshes.delete(name);
 		let serverTools: MCPToolDefinition[];
 		try {
-			const attachment = connection.transport.attachment;
 			serverTools = await listTools(connection);
-			// Listed on an attachment since lost, or for a connection since replaced: it describes neither.
-			if (this.#connections.get(name) !== connection || connection.transport.attachment !== attachment) {
+			// For a connection since replaced: it describes nothing registered.
+			if (this.#connections.get(name) !== connection) {
 				if (callProvoked) this.#callProvokedToolRefreshes.add(name);
 				return;
 			}
 		} catch (error) {
 			if (callProvoked) this.#callProvokedToolRefreshes.add(name);
+			// Listed on an attachment since left: the re-attach reload lists the new one.
+			if (error instanceof MCPAttachmentSuperseded) return;
 			throw error;
 		}
 		const reconnect: MCPReconnect = options => this.reconnectServer(name, options);
@@ -2175,7 +2196,10 @@ export class MCPManager implements MCPManagerApi {
 		const existing = this.#pendingResourceRefresh.get(name);
 		if (existing && existing.connection === connection) return existing.promise;
 
-		const doRefresh = async (): Promise<void> => {
+		// Owned by the attachment it starts on: once the link holds another one, it writes no cache, subscription or
+		// tracking and reports no change (the re-attach reload loads the new attachment's catalog).
+		const attachment = connection.transport.attachment;
+		const doRefresh = async (): Promise<boolean> => {
 			// Clear cached resources
 			connection.resources = undefined;
 			connection.resourceTemplates = undefined;
@@ -2186,7 +2210,7 @@ export class MCPManager implements MCPManagerApi {
 				listResources(connection),
 				listResourceTemplates(connection),
 			]);
-			if (templatesResult.status === "rejected") {
+			if (templatesResult.status === "rejected" && !(templatesResult.reason instanceof MCPAttachmentSuperseded)) {
 				logger.debug("Failed to list MCP resource templates", {
 					path: `mcp:${name}`,
 					error: templatesResult.reason,
@@ -2215,6 +2239,7 @@ export class MCPManager implements MCPManagerApi {
 				try {
 					const allUris = [...newUris];
 					await subscribeToResources(connection, allUris);
+					if (connection.transport.attachment !== attachment) return false;
 					const action = resolveSubscriptionPostAction(
 						this.#notificationsEnabled,
 						this.#notificationsEpoch,
@@ -2224,22 +2249,29 @@ export class MCPManager implements MCPManagerApi {
 						await unsubscribeFromResources(connection, allUris).catch(error => {
 							logger.debug("Failed to rollback stale MCP resource subscription", { path: `mcp:${name}`, error });
 						});
-						return;
+						return true;
 					}
 					if (action === "ignore") {
-						return;
+						return true;
 					}
 					this.#subscribedResources.set(name, newUris);
 				} catch (error) {
+					if (connection.transport.attachment !== attachment) return false;
 					logger.debug("Failed to re-subscribe to MCP resources", { path: `mcp:${name}`, error });
 				}
 			}
+			return connection.transport.attachment === attachment;
 		};
 
 		const promise = doRefresh()
-			.then(() => {
-				this.#emitCatalogChange({ serverName: name, kind: "resources" });
-			})
+			.then(
+				committed => {
+					if (committed) this.#emitCatalogChange({ serverName: name, kind: "resources" });
+				},
+				error => {
+					if (!(error instanceof MCPAttachmentSuperseded)) throw error;
+				},
+			)
 			.finally(() => {
 				const pending = this.#pendingResourceRefresh.get(name);
 				if (pending?.promise === promise) {
@@ -2287,7 +2319,14 @@ export class MCPManager implements MCPManagerApi {
 		if (!connection || !serverSupportsPrompts(connection.capabilities)) return;
 
 		connection.prompts = undefined;
-		await listPrompts(connection);
+		try {
+			await listPrompts(connection);
+		} catch (error) {
+			// Listed on an attachment since left: nothing registered or announced; the re-attach reload lists the new one.
+			if (error instanceof MCPAttachmentSuperseded) return;
+			throw error;
+		}
+		if (this.#connections.get(name) !== connection) return;
 
 		this.#onPromptsChanged?.(name);
 		this.#emitCatalogChange({ serverName: name, kind: "prompts" });
