@@ -315,6 +315,52 @@ describe("modern MCP client operations", () => {
 		expect(paramsOf(listen).notifications).toEqual({ resourceSubscriptions: ["res://b"] });
 	});
 
+	it("after a retarget that failed, a retry to the other identity still forgets the old identity's watches", async () => {
+		const reattached: boolean[] = [];
+		const connection = await connect({ onReattach: change => void reattached.push(change.identityChanged) });
+		const first = host.tunnel;
+		const watching = subscribeToResources(connection, ["res://private-to-the-old-account"]);
+		first.acknowledge(await nextResourceListen(first));
+		await watching;
+		const spec = connection.transport.spec;
+		if (spec.transport === "stdio") throw new Error("fixture is remote");
+		const other = { ...spec, headers: { Authorization: "Bearer SYNTHETIC-another-account" } };
+
+		host.attachFailure = new Error("SYNTHETIC attach refused");
+		expect(await rejectionOf(connection.transport.retarget(other))).toBe(host.attachFailure);
+		host.attachFailure = undefined;
+		await connection.transport.retarget(other); // the same target again: it attaches now
+		const second = host.tunnel;
+		await second.next("subscriptions/listen");
+		await settled();
+
+		// Compared with what was last attached (the old account), not with the target of the failed attempt.
+		expect(reattached).toEqual([true]);
+		expect(second.sent.filter(isSubscriptionListen).filter(isResourceListen)).toEqual([]);
+	});
+
+	it("after a retarget that failed, a return to the attached identity keeps its watches", async () => {
+		const reattached: boolean[] = [];
+		const connection = await connect({ onReattach: change => void reattached.push(change.identityChanged) });
+		const first = host.tunnel;
+		const watching = subscribeToResources(connection, ["res://a"]);
+		first.acknowledge(await nextResourceListen(first));
+		await watching;
+		const spec = connection.transport.spec;
+		if (spec.transport === "stdio") throw new Error("fixture is remote");
+
+		host.attachFailure = new Error("SYNTHETIC attach refused");
+		await rejectionOf(connection.transport.retarget({ ...spec, headers: { Authorization: "Bearer SYNTHETIC-another" } }));
+		host.attachFailure = undefined;
+		await connection.transport.retarget(spec);
+		const second = host.tunnel;
+		const resources = await nextResourceListen(second);
+		second.acknowledge(resources);
+
+		expect(reattached).toEqual([false]);
+		expect(paramsOf(resources).notifications).toEqual({ resourceSubscriptions: ["res://a"] });
+	});
+
 	it("watches again after the last watched resource was dropped", async () => {
 		const connection = await connect();
 		const tunnel = host.tunnel;

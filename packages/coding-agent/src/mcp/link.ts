@@ -120,6 +120,8 @@ export class HostLink implements MCPTransport {
 	#access: McpHostAccess | undefined;
 	#offReconnect: (() => void) | undefined;
 	#attached: Attached | undefined;
+	/** The spec of the last attachment that succeeded: a failed retarget leaves it as it was. */
+	#attachedSpec: McpServerSpec | undefined;
 	/**
 	 * Bumped whenever the attachment is superseded: lost, retargeted, closed.
 	 * Whatever was started for an earlier value — an attach, a credential
@@ -361,7 +363,6 @@ export class HostLink implements MCPTransport {
 		era?: McpEra,
 	): Promise<void> {
 		if (this.#closed) throw this.#closedError("Transport closed");
-		const replaced = this.#spec;
 		const generation = ++this.#generation;
 		this.#spec = spec;
 		const previous = this.#attached;
@@ -370,7 +371,7 @@ export class HostLink implements MCPTransport {
 		previous?.host.tunnel.close();
 		previous?.host.release();
 		this.onStateChange?.();
-		await this.#retake(generation, undefined, signal, replaced, recovery, era);
+		await this.#retake(generation, undefined, signal, recovery, era);
 	}
 
 	/**
@@ -407,6 +408,7 @@ export class HostLink implements MCPTransport {
 		const attached: Attached = { host, era, backlog: [], draining: false };
 		const decoder = new JsonLineDecoder();
 		this.#attached = attached;
+		this.#attachedSpec = spec;
 		this.#everAttached = true;
 		host.tunnel.start(
 			chunk => {
@@ -460,10 +462,12 @@ export class HostLink implements MCPTransport {
 		generation: number,
 		previous: Attached | undefined,
 		signal: AbortSignal | undefined,
-		replaced: McpServerSpec,
 		recovery: boolean,
 		era?: McpEra,
 	): Promise<void> {
+		// The identity reached before is the last one actually attached, not the last one asked for: after a retarget that
+		// failed, the next successful attach still compares with what the owner's watches were built for.
+		const before = this.#attachedSpec;
 		const attempt = (async () => {
 			try {
 				await this.#attach(generation, signal, !recovery, era);
@@ -483,7 +487,7 @@ export class HostLink implements MCPTransport {
 			this.#retaking = undefined;
 			this.onStateChange?.();
 			// Compared after the attach: its era probe may have refreshed the credentials too.
-			const identityChanged = mcpIdentity(this.#spec) !== mcpIdentity(replaced);
+			const identityChanged = before !== undefined && mcpIdentity(this.#attachedSpec!) !== mcpIdentity(before);
 			let reloaded: Promise<void> = Promise.resolve();
 			try {
 				reloaded = Promise.resolve(this.onReattach?.({ identityChanged }));
@@ -506,7 +510,7 @@ export class HostLink implements MCPTransport {
 		const generation = ++this.#generation;
 		this.#attached = undefined;
 		this.#failPending(this.#closedError(reason ? `MCP host connection lost: ${reason}` : "MCP host connection lost"));
-		void this.#retake(generation, attached, undefined, this.#spec, false).catch(() => {});
+		void this.#retake(generation, attached, undefined, false).catch(() => {});
 		this.onStateChange?.();
 	}
 
@@ -516,7 +520,7 @@ export class HostLink implements MCPTransport {
 		if (attached) {
 			this.#lost(attached, "host restarted");
 		} else if (!this.#retaking) {
-			void this.#retake(++this.#generation, undefined, undefined, this.#spec, false).catch(() => {});
+			void this.#retake(++this.#generation, undefined, undefined, false).catch(() => {});
 		}
 	}
 
