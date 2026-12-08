@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
+import { MCPAttachmentSuperseded, subscribeToResources } from "@oh-my-pi/pi-coding-agent/mcp/client";
+import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
 import { MCPManager, type MCPStatusSnapshot } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { createRpcMcpStatus } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mcp";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
@@ -233,6 +234,148 @@ describe("MCP status snapshot", () => {
 			expect(manager.getTools().some(tool => tool.mcpServerName === "alpha")).toBe(true);
 		} finally {
 			release();
+			await manager.disconnectAll();
+		}
+	}, 30_000);
+
+	it("a request pinned to an attachment is refused at dispatch once the link took another; unpinned work still goes", async () => {
+		const manager = new MCPManager(workDir);
+		const ready = () => ["connected", "idle"].includes(statusOf(manager.getStatusSnapshot(), "alpha") ?? "");
+		try {
+			await manager.connectServers({ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } }, {}, undefined, 0);
+			await until(manager, ready);
+			const link = manager.getConnection("alpha")!.transport as HostLink;
+			const old = link.attachment!;
+			const moving = link.retarget(link.spec); // the requests below wait for this retake, then dispatch
+			const pinned = link.request("tools/list", { cursor: "SYNTHETIC-cursor-of-A" }, { attachment: old });
+			const unpinned = link.request<{ tools: unknown[] }>("tools/list", {});
+			await moving;
+			await expect(pinned).rejects.toThrow(/replaced/);
+			expect((await unpinned).tools.length).toBeGreaterThan(0);
+			expect(link.attachment).not.toBe(old);
+		} finally {
+			await manager.disconnectAll();
+		}
+	}, 30_000);
+
+	it("a catalog whose link moves between pages starts again from page one on the new attachment", async () => {
+		const manager = new MCPManager(workDir);
+		const ready = () => ["connected", "idle"].includes(statusOf(manager.getStatusSnapshot(), "alpha") ?? "");
+		try {
+			await manager.connectServers({ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } }, {}, undefined, 0);
+			await until(manager, ready);
+			const link = manager.getConnection("alpha")!.transport as HostLink;
+			const request = link.request.bind(link);
+			const sent: Array<{ cursor: unknown; pinned: unknown; outcome: string }> = [];
+			let paged = false;
+			link.request = (async (method: string, params?: Record<string, unknown>, options?: { attachment?: number }) => {
+				if (method !== "tools/list") return request(method, params as never, options as never);
+				const entry = { cursor: params?.cursor, pinned: options?.attachment, outcome: "sent" };
+				sent.push(entry);
+				// Page two of A is asked for while an auth refresh starts moving the link: it waits for the retake, then dispatches.
+				if (params?.cursor === "SYNTHETIC-page-2-of-A") void link.retarget(link.spec);
+				try {
+					const result = await request(method, params as never, options as never);
+					if (!paged) {
+						paged = true; // page one of A promises a page two
+						(result as { nextCursor?: string }).nextCursor = "SYNTHETIC-page-2-of-A";
+					}
+					return result;
+				} catch (error) {
+					entry.outcome = String((error as Error).message);
+					throw error;
+				}
+			}) as typeof link.request;
+			expect(await manager.reconnectServer("alpha")).not.toBeNull();
+			expect(ready()).toBe(true);
+			const [first, second, ...rest] = sent;
+			expect(first.cursor).toBeUndefined();
+			// A's cursor was refused at dispatch, never sent on B; the catalog then started again from page one.
+			expect([second.cursor, second.pinned, second.outcome]).toEqual(["SYNTHETIC-page-2-of-A", first.pinned, expect.stringContaining("replaced")]);
+			expect(rest.at(-1)?.cursor).toBeUndefined();
+			expect(rest.at(-1)?.outcome).toBe("sent");
+		} finally {
+			await manager.disconnectAll();
+		}
+	}, 30_000);
+
+	it("resources watched for one attachment are never asked for on the next", async () => {
+		const manager = new MCPManager(workDir);
+		const ready = () => ["connected", "idle"].includes(statusOf(manager.getStatusSnapshot(), "alpha") ?? "");
+		try {
+			await manager.connectServers({ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } }, {}, undefined, 0);
+			await until(manager, ready);
+			const connection = manager.getConnection("alpha")!;
+			// The synthetic fixture lists no resources; its connection is told it may watch some.
+			connection.capabilities = { ...connection.capabilities, resources: { subscribe: true } };
+			const link = connection.transport as HostLink;
+			const request = link.request.bind(link);
+			const filters: unknown[] = [];
+			link.request = ((method: string, params?: Record<string, unknown>, options?: unknown) => {
+				if (method === "subscriptions/listen") filters.push((params?.notifications as Record<string, unknown>)?.resourceSubscriptions);
+				return request(method, params as never, options as never);
+			}) as typeof link.request;
+			const old = link.attachment!;
+			await link.retarget(link.spec);
+			await expect(subscribeToResources(connection, ["synthetic://listed-on-A"], { attachment: old })).rejects.toBeInstanceOf(
+				MCPAttachmentSuperseded,
+			);
+			await Bun.sleep(50);
+			expect(filters.flat().filter(Boolean)).not.toContain("synthetic://listed-on-A");
+		} finally {
+			await manager.disconnectAll();
+		}
+	}, 30_000);
+
+	it("a first discovery crossed by a credential refresh connects on the replacement instead of closing it", async () => {
+		const manager = new MCPManager(workDir);
+		const ready = () => ["connected", "idle"].includes(statusOf(manager.getStatusSnapshot(), "alpha") ?? "");
+		const original = HostLink.prototype.request;
+		let crossed = false;
+		HostLink.prototype.request = function (this: HostLink, method: string, params?: never, options?: never) {
+			const sent = original.call(this, method, params, options);
+			if (method === "server/discover" && !crossed) {
+				crossed = true;
+				void this.retarget(this.spec); // the refresh retargets the link while its first discovery is out
+			}
+			return sent;
+		} as typeof original;
+		try {
+			const result = await manager.connectServers(
+				{ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } },
+				{},
+				undefined,
+				0,
+			);
+			expect(crossed).toBe(true);
+			expect(result.errors.size).toBe(0);
+			await until(manager, ready);
+			expect(manager.getTools().some(tool => tool.mcpServerName === "alpha")).toBe(true);
+		} finally {
+			HostLink.prototype.request = original;
+			await manager.disconnectAll();
+		}
+	}, 30_000);
+
+	it("a reconnect whose tools-changed callback disconnects the server does not report success", async () => {
+		const manager = new MCPManager(workDir);
+		const ready = () => ["connected", "idle"].includes(statusOf(manager.getStatusSnapshot(), "alpha") ?? "");
+		const connected: string[] = [];
+		try {
+			await manager.connectServers({ alpha: { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] } }, {}, undefined, 0);
+			await until(manager, ready);
+			manager.addConnectionStatusListener(event => {
+				if (event.type === "connected") connected.push(event.serverName);
+			});
+			let armed = true;
+			manager.setOnToolsChanged(() => {
+				if (!armed) return;
+				armed = false;
+				void manager.disconnectServer("alpha");
+			});
+			expect(await manager.reconnectServer("alpha")).toBeNull();
+			expect(connected).toEqual([]);
+		} finally {
 			await manager.disconnectAll();
 		}
 	}, 30_000);

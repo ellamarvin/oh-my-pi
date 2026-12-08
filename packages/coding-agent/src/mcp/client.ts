@@ -287,12 +287,16 @@ class ConnectionListens {
 			acknowledged.reject(error);
 			this.#ended(listen);
 		};
+		// Pinned to the attachment it starts on: a filter (the watched URIs among them) is never sent on a replacement,
+		// which opens its own streams (`reopen`).
+		const attachment = this.#transport instanceof HostLink ? this.#transport.attachment : undefined;
 		this.#transport
 			.request(
 				"subscriptions/listen",
 				{ notifications: filter },
 				{
 					signal: controller.signal,
+					attachment,
 					onRequestId: allocated => {
 						id = allocated;
 						this.#unacknowledged.set(allocated, acknowledged);
@@ -409,6 +413,9 @@ export class MCPAttachmentSuperseded extends Error {
 	}
 }
 
+/** Loads of one server that may each find its link on a newer attachment before one commits. */
+export const MAX_ATTACHMENT_LOADS = 3;
+
 /** The attachment a connection's link holds (`HostLink.attachment`); undefined for other transports and while detached. */
 export const attachmentOf = (connection: MCPServerConnection): number | undefined =>
 	connection.transport instanceof HostLink ? connection.transport.attachment : undefined;
@@ -474,7 +481,10 @@ export async function discoverServer(
 	const result = await onAttachment(
 		connection,
 		attachment,
-		connection.transport.request<MCPDiscoverResult>("server/discover", catalogParams(connection), options),
+		connection.transport.request<MCPDiscoverResult>("server/discover", catalogParams(connection), {
+			...options,
+			attachment,
+		}),
 	);
 	assertComplete(connection, "server/discover", result);
 	if (!isRecord(result.capabilities)) {
@@ -554,14 +564,29 @@ export async function connectToServer(
 
 	const connect = async (): Promise<HostedMCPConnection> => {
 		await link.connect(signal);
-		await discoverServer(connection, { signal });
-		try {
-			await listens.openLists();
-		} catch (error) {
-			// The server works without change notifications; its lists just stay as fetched.
-			logger.warn("Failed to open MCP list-change subscription", { path: `mcp:${name}`, error });
+		// A credential refresh may retarget the link while it is first discovered or watched: that work then belongs to an
+		// attachment nobody uses, and the replacement is discovered and watched in turn, within this connect's deadline.
+		for (let attempt = 1; ; attempt++) {
+			await link.settled(signal);
+			const attachment = link.attachment;
+			try {
+				await discoverServer(connection, { signal });
+				try {
+					await listens.openLists();
+				} catch (error) {
+					// The server works without change notifications; its lists just stay as fetched.
+					if (link.attachment === attachment) {
+						logger.warn("Failed to open MCP list-change subscription", { path: `mcp:${name}`, error });
+					}
+				}
+				if (link.attachment === attachment) return connection;
+			} catch (error) {
+				if (!(error instanceof MCPAttachmentSuperseded)) throw error;
+			}
+			if (attempt >= MAX_ATTACHMENT_LOADS) {
+				throw new Error(`MCP server "${name}" changed its attachment while it was being connected`);
+			}
 		}
-		return connection;
 	};
 
 	try {
@@ -603,7 +628,7 @@ async function listAll<R extends { nextCursor?: string }, T>(
 		const page = await onAttachment(
 			connection,
 			attachment,
-			connection.transport.request<R>(method, catalogParams(connection, cursor), options),
+			connection.transport.request<R>(method, catalogParams(connection, cursor), { ...options, attachment }),
 		);
 		assertComplete(connection, method, page);
 		all.push(...items(page));
@@ -766,10 +791,19 @@ export async function readResource(
 	return requestWithInput<MCPResourceReadResult>(connection, "resources/read", { uri }, options);
 }
 
-async function watchResources(connection: MCPServerConnection, uris: string[], watched: boolean): Promise<void> {
+/** @throws MCPAttachmentSuperseded when `attachment` is given and the link holds another one: the set is left as it is. */
+async function watchResources(
+	connection: MCPServerConnection,
+	uris: string[],
+	watched: boolean,
+	options?: { attachment?: number },
+): Promise<void> {
 	if (uris.length === 0 || !connection.capabilities.resources?.subscribe) return;
 	const listens = (connection as ListeningConnection)[kListens];
 	if (!listens) throw new Error(`MCP server "${connection.name}" is not connected through the MCP host`);
+	if (options && "attachment" in options && attachmentOf(connection) !== options.attachment) {
+		throw new MCPAttachmentSuperseded(connection.name);
+	}
 	try {
 		await listens.watch(uris, watched);
 	} catch (error) {
@@ -779,21 +813,32 @@ async function watchResources(connection: MCPServerConnection, uris: string[], w
 
 /**
  * Receive update notifications for `uris`, in addition to those already
- * watched. A server that refuses is logged, not thrown.
+ * watched. A server that refuses is logged, not thrown. With `attachment`, URIs listed on that attachment of the link
+ * are watched only while the link still holds it.
  *
  * @throws when `connection` was not made by {@link connectToServer}.
+ * @throws MCPAttachmentSuperseded when `attachment` is given and the link holds another one.
  */
-export async function subscribeToResources(connection: MCPServerConnection, uris: string[]): Promise<void> {
-	await watchResources(connection, uris, true);
+export async function subscribeToResources(
+	connection: MCPServerConnection,
+	uris: string[],
+	options?: { attachment?: number },
+): Promise<void> {
+	await watchResources(connection, uris, true, options);
 }
 
 /**
  * Stop receiving update notifications for `uris`.
  *
  * @throws when `connection` was not made by {@link connectToServer}.
+ * @throws MCPAttachmentSuperseded when `attachment` is given and the link holds another one.
  */
-export async function unsubscribeFromResources(connection: MCPServerConnection, uris: string[]): Promise<void> {
-	await watchResources(connection, uris, false);
+export async function unsubscribeFromResources(
+	connection: MCPServerConnection,
+	uris: string[],
+	options?: { attachment?: number },
+): Promise<void> {
+	await watchResources(connection, uris, false, options);
 }
 
 /**

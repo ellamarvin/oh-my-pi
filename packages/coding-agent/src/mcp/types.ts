@@ -299,6 +299,12 @@ export interface MCPRequestOptions {
 	 * notifications are tagged with that id.
 	 */
 	onRequestId?: (id: string | number) => void;
+	/**
+	 * Send only on this attachment of a host link (`HostLink.attachment`): checked at dispatch, after every wait (a retake,
+	 * an auth refresh), so a request whose parameters belong to one attachment (a catalog cursor, a subscription filter)
+	 * is refused rather than sent on a replacement. Other transports ignore it.
+	 */
+	attachment?: number;
 }
 
 /** Transport interface - abstracts stdio/http */

@@ -730,6 +730,10 @@ export class HostLink implements MCPTransport {
 		const attached = this.#attached;
 		if (!attached) throw this.#notConnected();
 		if (signal?.aborted) throw abortReason(signal);
+		// Pinned to an attachment the link no longer holds: nothing is sent.
+		if (options?.attachment !== undefined && options.attachment !== this.#generation) {
+			throw this.#closedError("MCP server connection was replaced");
+		}
 
 		const id = ++this.#lastId;
 		const generation = this.#generation;

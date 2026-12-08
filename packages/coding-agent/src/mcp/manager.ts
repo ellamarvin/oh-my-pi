@@ -21,6 +21,7 @@ import {
 	listResources,
 	listResourceTemplates,
 	listTools,
+	MAX_ATTACHMENT_LOADS,
 	MCP_DEFAULT_IDLE_MS,
 	MCPAttachmentSuperseded,
 	MCPConnectionTimeoutError,
@@ -122,9 +123,6 @@ class WatchedMap<K, V> extends Map<K, V> {
 
 export type McpCatalogChangeEvent = { serverName: string; kind: "resources" | "prompts" };
 export type MCPConfigLoader = (cwd: string, options?: LoadMCPConfigsOptions) => Promise<LoadMCPConfigsResult>;
-
-/** Loads of one server that may each find the link on a newer attachment before one commits (`#loadOnAttachment`). */
-const MAX_ATTACHMENT_LOADS = 3;
 
 /** A startup tool listing; null when the link left its attachment meanwhile (the re-attach reload loads the new one). */
 type ToolLoadResult = {
@@ -1810,17 +1808,15 @@ export class MCPManager implements MCPManagerApi {
 		this.#pendingConnections.delete(name);
 		this.#pendingToolLoads.delete(name);
 		try {
-			let live: MCPServerConnection;
-			if (connection) {
-				const loaded = await this.#relinkServer(name, connection, config, options);
-				// Success names the attachment the reconnect loaded, and only while the link still holds it: when it was
-				// replaced meanwhile, the replacement's own reload reports, not this reconnect.
-				if (loaded === null || connection.transport.attachment !== loaded || this.#connections.get(name) !== connection)
-					return null;
-				live = connection;
-			} else {
-				live = await this.#connectAndWireServer(name, config, source, reconnectEpoch);
-			}
+			// Both branches name the connection and the exact attachment they loaded (tools-changed callbacks included).
+			const loaded = connection
+				? { live: connection, attachment: await this.#relinkServer(name, connection, config, options) }
+				: await this.#connectAndWireServer(name, config, source, reconnectEpoch);
+			// Success only while that very connection is registered and its link still holds that attachment: when it was
+			// replaced or disconnected meanwhile (a callback may do that), the replacement reports, not this reconnect.
+			const { live, attachment } = loaded;
+			if (attachment === null || this.#connections.get(name) !== live || live.transport.attachment !== attachment)
+				return null;
 			logger.debug("MCP reconnected", { path: `mcp:${name}`, tools: live.tools?.length ?? 0 });
 			this.#emitConnectionStatus({ type: "connected", serverName: name });
 			return live;
@@ -1878,10 +1874,11 @@ export class MCPManager implements MCPManagerApi {
 		this.#ready.delete(name);
 		const loaded = await this.#loadOnAttachment(name, connection, signal, true);
 		if (loaded === null) return null;
-		this.#notifyOwnerToolsChanged().catch(error => logger.debug("MCP tools-changed handler failed", { error }));
 		// A listing begun before the reload describes what the server offered then.
 		this.#pendingResourceRefresh.delete(name);
 		void this.#loadServerResourcesAndPrompts(name, connection);
+		// Awaited: the caller's success check comes after the owner's callbacks, which may disconnect the server.
+		await this.#notifyOwnerToolsChanged().catch(error => logger.debug("MCP tools-changed handler failed", { error }));
 		return loaded;
 	}
 
@@ -2046,7 +2043,7 @@ export class MCPManager implements MCPManagerApi {
 		config: MCPServerConfig,
 		source: SourceMeta | undefined,
 		reconnectEpoch: number,
-	): Promise<MCPServerConnection> {
+	): Promise<{ live: HostedMCPConnection; attachment: number }> {
 		// Opened before resolving credentials: a disconnect during that wait must abort this connect too.
 		const scope = this.#beginConnect(name);
 		const resolvedConfig = await this.#resolveAuthConfig(config, { signal: scope.signal });
@@ -2066,12 +2063,13 @@ export class MCPManager implements MCPManagerApi {
 		this.#connections.set(name, connection);
 		this.#wireLink(name, connection);
 		try {
-			if ((await this.#loadOnAttachment(name, connection, scope.signal, false)) === null) {
+			const attachment = await this.#loadOnAttachment(name, connection, scope.signal, false);
+			if (attachment === null) {
 				throw new Error(`Server "${name}" was replaced during reconnection`);
 			}
-			this.#notifyOwnerToolsChanged().catch(error => logger.debug("MCP tools-changed handler failed", { error }));
 			void this.#loadServerResourcesAndPrompts(name, connection);
-			return connection;
+			await this.#notifyOwnerToolsChanged().catch(error => logger.debug("MCP tools-changed handler failed", { error }));
+			return { live: connection, attachment };
 		} catch (error) {
 			// Detach synchronously and close in the background so a slow close
 			// cannot delay the rejection.
@@ -2196,9 +2194,10 @@ export class MCPManager implements MCPManagerApi {
 		const existing = this.#pendingResourceRefresh.get(name);
 		if (existing && existing.connection === connection) return existing.promise;
 
-		// Owned by the attachment it starts on: once the link holds another one, it writes no cache, subscription or
-		// tracking and reports no change (the re-attach reload loads the new attachment's catalog).
+		// Owned by the attachment it starts on: once the link holds another one (or the server was replaced), it writes no
+		// cache, subscription or tracking and reports no change (the re-attach reload loads the new attachment's catalog).
 		const attachment = connection.transport.attachment;
+		const owns = () => this.#connections.get(name) === connection && connection.transport.attachment === attachment;
 		const doRefresh = async (): Promise<boolean> => {
 			// Clear cached resources
 			connection.resources = undefined;
@@ -2218,6 +2217,7 @@ export class MCPManager implements MCPManagerApi {
 			}
 			if (resourcesResult.status === "rejected") throw resourcesResult.reason;
 			const resources = resourcesResult.value;
+			if (!owns()) return false;
 			if (this.#notificationsEnabled && connection.capabilities.resources?.subscribe) {
 				const newUris = new Set(resources.map(r => r.uri));
 				const oldUris = this.#subscribedResources.get(name);
@@ -2228,18 +2228,20 @@ export class MCPManager implements MCPManagerApi {
 					const removed = [...oldUris].filter(uri => !newUris.has(uri));
 					if (removed.length > 0) {
 						try {
-							await unsubscribeFromResources(connection, removed);
+							await unsubscribeFromResources(connection, removed, { attachment });
 						} catch (error) {
+							if (!owns()) return false;
 							logger.debug("Failed to unsubscribe stale MCP resources", { path: `mcp:${name}`, error });
 						}
 					}
 				}
+				if (!owns()) return false;
 
 				// Subscribe to the current set and update tracking atomically
 				try {
 					const allUris = [...newUris];
-					await subscribeToResources(connection, allUris);
-					if (connection.transport.attachment !== attachment) return false;
+					await subscribeToResources(connection, allUris, { attachment });
+					if (!owns()) return false;
 					const action = resolveSubscriptionPostAction(
 						this.#notificationsEnabled,
 						this.#notificationsEpoch,
@@ -2256,11 +2258,11 @@ export class MCPManager implements MCPManagerApi {
 					}
 					this.#subscribedResources.set(name, newUris);
 				} catch (error) {
-					if (connection.transport.attachment !== attachment) return false;
+					if (!owns()) return false;
 					logger.debug("Failed to re-subscribe to MCP resources", { path: `mcp:${name}`, error });
 				}
 			}
-			return connection.transport.attachment === attachment;
+			return owns();
 		};
 
 		const promise = doRefresh()
