@@ -132,6 +132,13 @@ describe("overflow and payload rejection wording (#9235)", () => {
 		["Request exceeds the maximum size allowed by this model", false, true, undefined],
 		// Vertex AI's 30 MB request cap, relayed by OpenRouter for Muse Spark.
 		["invalid_prompt: The message size (33281689 bytes) exceeds 30.000MB limit.", false, true, 400],
+		// Anthropic's in-stream size rejection carries no HTTP status.
+		[
+			"Anthropic stream error (invalid_request_error): Request size exceeds limits. Please reduce the size of your prompt.",
+			false,
+			true,
+			undefined,
+		],
 		["413 Forbidden", false, false, undefined],
 		["400 (no body)", true, false, undefined],
 		['400 status code: {"error":"Error from inference backend: 400 status code (no body)"}', true, false, undefined],

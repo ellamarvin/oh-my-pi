@@ -179,6 +179,9 @@ const PAYLOAD_REJECTION_PATTERNS = [
 	// Vertex AI's 30 MB request cap, a 400 also relayed by gateways routing there (OpenRouter's Muse and Claude):
 	// "The message size (30037042 bytes) exceeds 30.000MB limit."
 	/\bmessage size \(\d+ bytes\) exceeds [\d.]+\s*MB limit/i,
+	// Anthropic's in-stream rejection, sent after a 200 so no 413 status is attached:
+	// "Anthropic stream error (invalid_request_error): Request size exceeds limits. Please reduce the size of your prompt."
+	/\brequest size exceeds limits?\b/i,
 ] as const;
 
 function matchesPayloadRejectionText(text: string): boolean {
